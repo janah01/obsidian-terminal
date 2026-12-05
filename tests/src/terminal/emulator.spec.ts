@@ -1111,13 +1111,17 @@ describe("XtermTerminalEmulator on ConPTY", () => {
     resize: Pseudoterminal["resize"],
     win32Backend: Pseudoterminal["win32Backend"] = "conpty",
     consoleHost?: Pseudoterminal["consoleHost"],
+    exit = Promise.withResolvers<number>(),
   ): XtermTerminalEmulator<StubAddons> {
     return new XtermTerminalEmulator(
       document.createElement("div"),
       vi.fn((): Pseudoterminal => ({
         consoleHost,
-        kill: vi.fn(),
-        onExit: Promise.resolve(0),
+        // The shell runs until the terminal kills it.
+        kill: vi.fn(() => {
+          exit.resolve(0);
+        }),
+        onExit: exit.promise,
         pipe: vi.fn(),
         resize,
         resizeIsAcknowledged: true,
@@ -1291,4 +1295,49 @@ describe("XtermTerminalEmulator on ConPTY", () => {
       }
     },
   );
+
+  it("resizes as xterm.js does once the shell exited", async () => {
+    const dimensions = vi.fn(() => ({ cols: 20, rows: 5 })),
+      resize = vi.fn().mockResolvedValue(undefined),
+      exit = Promise.withResolvers<number>(),
+      emulator = conPtyEmulator(
+        dimensions,
+        resize,
+        "conpty",
+        Promise.resolve({
+          detail: null,
+          engine: "conhost",
+          fallback: null,
+          path: null,
+        }),
+        exit,
+      ),
+      { terminal } = emulator;
+    await emulator.pseudoterminal;
+    exit.resolve(0);
+    await exit.promise;
+    vi.useFakeTimers();
+    try {
+      await resized(emulator);
+      await new Promise<void>((resolve) => {
+        terminal.write(
+          `Z\r\nY\r\n${"A".repeat(25)}\r\n${"B".repeat(15)}\r\n> `,
+          resolve,
+        );
+        void vi.advanceTimersByTimeAsync(100);
+      });
+      dimensions.mockReturnValue({ cols: 10, rows: 5 });
+      await resized(emulator);
+      dimensions.mockReturnValue({ cols: 20, rows: 5 });
+      await resized(emulator);
+
+      // No ConPTY reflows or repaints: the rows stay where xterm.js put them.
+      const { normal } = terminal.buffer;
+      expect(normal.getLine(normal.baseY)?.translateToString(true)).toBe("Y");
+      expect(normal.cursorY).toBe(4);
+    } finally {
+      vi.useRealTimers();
+      await emulator.close(false);
+    }
+  });
 });

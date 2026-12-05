@@ -275,11 +275,15 @@ export class XtermTerminalEmulator<A> {
     );
     this.pseudoterminal = this.#opened.then(async (pty0) => {
       await pty0.pipe(terminal);
-      // ConPTY's screen now follows the terminal's.
-      this.#conPtyReflow.active = pty0.win32Backend === "conpty";
+      if (this.#running) {
+        // ConPTY's screen now follows the terminal's.
+        this.#conPtyReflow.active = pty0.win32Backend === "conpty";
+      }
       void pty0.consoleHost?.then(({ engine }) => {
-        // The console host built into Windows repaints after every resize.
-        this.#conPtyReflow.repaints = engine === "conhost";
+        if (this.#conPtyReflow.active) {
+          // The console host built into Windows repaints after every resize.
+          this.#conPtyReflow.repaints = engine === "conhost";
+        }
       }, noop);
       return pty0;
     });
@@ -291,6 +295,9 @@ export class XtermTerminalEmulator<A> {
       })
       .finally(() => {
         this.#running = false;
+        // ConPTY is gone: nothing repaints or reflows the screen any more.
+        this.#conPtyReflow.active = false;
+        this.#conPtyReflow.repaints = false;
       })
       .catch(noop);
   }
