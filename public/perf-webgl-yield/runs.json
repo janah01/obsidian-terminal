@@ -75,7 +75,7 @@
   },
   {
    "build": "base",
-   "case": "21st terminal opened beside 20, 30 s",
+   "case": "one terminal in view, then 20 tabs opened beside it 300 ms apart, watched 15 s more",
    "pass": 1,
    "load1": 22.3,
    "lostContextsOfTerminalInView": 1,
@@ -84,7 +84,7 @@
   },
   {
    "build": "branch",
-   "case": "21st terminal opened beside 20, 30 s",
+   "case": "one terminal in view, then 20 tabs opened beside it 300 ms apart, watched 15 s more",
    "pass": 1,
    "load1": 5.93,
    "lostContextsOfTerminalInView": 0,
@@ -93,7 +93,7 @@
   },
   {
    "build": "base",
-   "case": "21st terminal opened beside 20, 30 s",
+   "case": "one terminal in view, then 20 tabs opened beside it 300 ms apart, watched 15 s more",
    "pass": 2,
    "load1": 3.96,
    "lostContextsOfTerminalInView": 1,
@@ -102,7 +102,7 @@
   },
   {
    "build": "branch",
-   "case": "21st terminal opened beside 20, 30 s",
+   "case": "one terminal in view, then 20 tabs opened beside it 300 ms apart, watched 15 s more",
    "pass": 2,
    "load1": 2.42,
    "lostContextsOfTerminalInView": 0,
@@ -111,7 +111,7 @@
   },
   {
    "build": "base",
-   "case": "21st terminal opened beside 20, 30 s",
+   "case": "one terminal in view, then 20 tabs opened beside it 300 ms apart, watched 15 s more",
    "pass": 3,
    "load1": 26.83,
    "lostContextsOfTerminalInView": 1,
@@ -120,7 +120,7 @@
   },
   {
    "build": "branch",
-   "case": "21st terminal opened beside 20, 30 s",
+   "case": "one terminal in view, then 20 tabs opened beside it 300 ms apart, watched 15 s more",
    "pass": 3,
    "load1": 80.0,
    "lostContextsOfTerminalInView": 0,
@@ -129,7 +129,7 @@
   },
   {
    "build": "base",
-   "case": "21st terminal opened beside 20, 30 s",
+   "case": "one terminal in view, then 20 tabs opened beside it 300 ms apart, watched 15 s more",
    "pass": 4,
    "load1": 17.16,
    "lostContextsOfTerminalInView": 1,
@@ -138,7 +138,7 @@
   },
   {
    "build": "branch",
-   "case": "21st terminal opened beside 20, 30 s",
+   "case": "one terminal in view, then 20 tabs opened beside it 300 ms apart, watched 15 s more",
    "pass": 4,
    "load1": 6.28,
    "lostContextsOfTerminalInView": 0,
@@ -147,7 +147,7 @@
   },
   {
    "build": "base",
-   "case": "21st terminal opened beside 20, recorded",
+   "case": "one terminal in view, then 20 tabs opened beside it, recorded",
    "pass": 1,
    "load1": 3.64,
    "blankFramesOfTerminalInView": 2,
@@ -155,7 +155,7 @@
   },
   {
    "build": "branch",
-   "case": "21st terminal opened beside 20, recorded",
+   "case": "one terminal in view, then 20 tabs opened beside it, recorded",
    "pass": 1,
    "load1": 3.67,
    "blankFramesOfTerminalInView": 1,
@@ -163,7 +163,7 @@
   },
   {
    "build": "base",
-   "case": "21st terminal opened beside 20, recorded",
+   "case": "one terminal in view, then 20 tabs opened beside it, recorded",
    "pass": 2,
    "load1": 3.4,
    "blankFramesOfTerminalInView": 2,
@@ -171,7 +171,7 @@
   },
   {
    "build": "branch",
-   "case": "21st terminal opened beside 20, recorded",
+   "case": "one terminal in view, then 20 tabs opened beside it, recorded",
    "pass": 2,
    "load1": 3.46,
    "blankFramesOfTerminalInView": 1,
@@ -179,7 +179,7 @@
   },
   {
    "build": "base",
-   "case": "21st terminal opened beside 20, recorded",
+   "case": "one terminal in view, then 20 tabs opened beside it, recorded",
    "pass": 3,
    "load1": 3.0,
    "blankFramesOfTerminalInView": 2,
@@ -187,7 +187,7 @@
   },
   {
    "build": "branch",
-   "case": "21st terminal opened beside 20, recorded",
+   "case": "one terminal in view, then 20 tabs opened beside it, recorded",
    "pass": 3,
    "load1": 3.83,
    "blankFramesOfTerminalInView": 1,
@@ -385,7 +385,7 @@
   },
   {
    "build": "base",
-   "case": "21st terminal opened beside 20, recorded, the clip in this pull request",
+   "case": "one terminal in view, then 20 tabs opened beside it, recorded, the clip in this pull request",
    "pass": 4,
    "terminalInViewOnWebglAtEnd": false,
    "lostContextsOfTerminalInView": 1,
@@ -398,7 +398,7 @@
   },
   {
    "build": "branch",
-   "case": "21st terminal opened beside 20, recorded, the clip in this pull request",
+   "case": "one terminal in view, then 20 tabs opened beside it, recorded, the clip in this pull request",
    "pass": 4,
    "terminalInViewOnWebglAtEnd": true,
    "lostContextsOfTerminalInView": 0,
