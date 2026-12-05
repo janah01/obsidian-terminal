@@ -341,6 +341,54 @@ describe("Smooth resize", () => {
     },
   );
 
+  it.each([
+    { from: 26_100, to: 19_045 },
+    { from: 19_045, to: 26_100 },
+  ])(
+    "preserves smooth ConPTY resize order when build $from changes to $to",
+    async ({ from, to }) => {
+      const session = openSession(true, "conpty", { conPtyBuildNumber: from }),
+        { terminal } = session.emulator,
+        writing90 = Promise.withResolvers<undefined>(),
+        writing100 = Promise.withResolvers<undefined>();
+      await session.emulator.pseudoterminal;
+      await session.report(80);
+      session.resize.mockImplementation((cols) => {
+        if (cols === 90) return writing90.promise;
+        if (cols === 100) return writing100.promise;
+        return Promise.resolve();
+      });
+
+      const first = session.report(90);
+      await vi.advanceTimersByTimeAsync(100);
+      const second = session.report(100);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(terminal.cols).toBe(100);
+      terminal.options.windowsPty = { backend: "conpty", buildNumber: to };
+      const third = session.report(110);
+      await vi.advanceTimersByTimeAsync(100);
+
+      writing90.resolve(undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      const fourth = session.report(120);
+      await vi.advanceTimersByTimeAsync(100);
+      writing100.resolve(undefined);
+      await Promise.all([first, second, third, fourth]);
+
+      expect.soft(session.resize.mock.calls).toEqual([
+        [80, 24],
+        [90, 24],
+        [100, 24],
+        [110, 24],
+        [120, 24],
+      ]);
+      expect(session.resize.mock.calls.at(-1)).toEqual([
+        terminal.cols,
+        terminal.rows,
+      ]);
+    },
+  );
+
   it("paints ConPTY's corrected viewport before a smooth resize returns", async () => {
     const session = openSession(true),
       { terminal } = session.emulator;

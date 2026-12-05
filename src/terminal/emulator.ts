@@ -231,6 +231,7 @@ class SmoothResize {
   readonly #reports: PendingResize[] = [];
   #gridTimer?: number;
   #ptyTimer?: number;
+  #queuedConPty?: Promise<void>;
   #restoreTimer?: number;
   #redrawGap = 0;
   readonly #listeners: readonly IDisposable[];
@@ -242,7 +243,7 @@ class SmoothResize {
     public mode: RendererAddon.RendererOption,
     private readonly resizeGrid: (cols: number, rows: number) => void,
     private readonly conPtyReflow: ConPtyReflow,
-    private readonly resizeConPty: () => Promise<void>,
+    private readonly resizeConPty: (uncorrected?: GridSize) => Promise<void>,
   ) {
     const listeners: IDisposable[] = [];
     this.#listeners = listeners;
@@ -334,10 +335,10 @@ class SmoothResize {
       for (const request of this.#reports.splice(0)) request.reject(error);
       return;
     }
-    this.#schedulePTY(atOnce || (changed && this.#inStep));
+    this.#schedulePTY(atOnce || (changed && this.#inStep), changed);
   }
 
-  #schedulePTY(atOnce = false): void {
+  #schedulePTY(atOnce = false, changed = false): void {
     if (
       !this.#reports.length ||
       this.#pendingGrid ||
@@ -345,14 +346,25 @@ class SmoothResize {
     )
       return;
     self.clearTimeout(this.#ptyTimer);
-    if (this.conPtyReflow.correcting && this.pty.resize) {
-      // The queue must see even a return to the last acknowledged size.
-      this.#settleReports(this.resizeConPty);
-      return;
-    }
     const { terminal, pty, ptySize } = this,
       { cols, rows } = terminal,
-      alternate = terminal.buffer.active.type === "alternate",
+      correcting = this.conPtyReflow.correcting;
+    if ((this.#queuedConPty || correcting) && pty.resize) {
+      // A build change can end correction while earlier fits are still queued.
+      this.#settleReports(async () => {
+        const run = this.resizeConPty(
+          changed && !correcting ? { cols, rows } : undefined,
+        );
+        this.#queuedConPty = run;
+        try {
+          await run;
+        } finally {
+          if (this.#queuedConPty === run) this.#queuedConPty = undefined;
+        }
+      });
+      return;
+    }
+    const alternate = terminal.buffer.active.type === "alternate",
       last = ptySize.last,
       same = ptySize.matches(cols, rows);
     if (
@@ -567,6 +579,7 @@ export class XtermTerminalEmulator<A> {
   readonly #conPtyReflow: ConPtyReflow;
   /** ConPTY resizes, one after another. */
   #conPtyResizes: Promise<void> = Promise.resolve();
+  #smoothConPtySizes?: ReturnType<ConPtyReflow["takeSizes"]>;
   #resizePaint?: { flush?: () => void };
   readonly #opening = new AbortController();
   readonly #opened: Promise<Pseudoterminal>;
@@ -777,7 +790,7 @@ export class XtermTerminalEmulator<A> {
                   mode,
                   this.#resizeGrid,
                   this.#conPtyReflow,
-                  () => this.#resizeConPty(pty),
+                  (uncorrected) => this.#resizeConPty(pty, uncorrected),
                 );
             },
             (paint) => {
@@ -945,11 +958,24 @@ export class XtermTerminalEmulator<A> {
    * ConPTY reflows its screen at each size, and the terminal moved its cursor
    * to the row ConPTY puts its own on, so ConPTY must take the same steps.
    */
-  async #resizeConPty(pty: Pseudoterminal): Promise<void> {
+  async #resizeConPty(
+    pty: Pseudoterminal,
+    uncorrected?: GridSize,
+  ): Promise<void> {
+    const reflow = this.#conPtyReflow;
+    if (uncorrected) {
+      // Take earlier corrected fits before recording this uncorrected one.
+      const sizes = (this.#smoothConPtySizes ??= []);
+      for (const size of reflow.takeSizes()) sizes.push(size);
+      sizes.push([uncorrected.cols, uncorrected.rows]);
+    }
     const run = this.#conPtyResizes.then(async () => {
-      const reflow = this.#conPtyReflow,
-        sizes = reflow.takeSizes(),
-        { cols, rows } = this.terminal,
+      let sizes = reflow.takeSizes();
+      if (this.#smoothConPtySizes) {
+        sizes = this.#smoothConPtySizes.concat(sizes);
+        this.#smoothConPtySizes = undefined;
+      }
+      const { cols, rows } = this.terminal,
         last = sizes.at(-1),
         inStep = last
           ? last[0] === cols && last[1] === rows
