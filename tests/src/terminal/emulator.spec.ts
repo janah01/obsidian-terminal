@@ -6,16 +6,16 @@ import {
 import { Server } from "node:net";
 import { PassThrough } from "node:stream";
 import { App } from "obsidian";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  whileExperimentEnabled,
+  type ExperimentSettings,
+} from "../../../src/experiments.js";
 import { TerminalPlugin } from "../../../src/main.js";
 import {
   DisposerAddon,
   RendererAddon,
 } from "../../../src/terminal/emulator-addons.js";
-import {
-  whileExperimentEnabled,
-  type ExperimentSettings,
-} from "../../../src/experiments.js";
 import { XtermTerminalEmulator } from "../../../src/terminal/emulator.js";
 import * as environment from "../../../src/terminal/environment.js";
 import {
@@ -96,6 +96,7 @@ describe("Smooth resize", () => {
     on: boolean,
     backend: Backend = "conpty",
     options: {
+      readonly conPtyBuildNumber?: number;
       readonly pipe?: () => Promise<void>;
       readonly resizable?: boolean;
       readonly webglHook?: boolean;
@@ -105,6 +106,7 @@ describe("Smooth resize", () => {
     let size = { cols: 80, rows: 24 },
       enabled = on;
     const changed = vi.fn<() => void>(),
+      exit = Promise.withResolvers<number>(),
       event = vi.fn(() => ({ dispose: vi.fn() })),
       canvas = {
         activate: vi.fn(),
@@ -125,7 +127,9 @@ describe("Smooth resize", () => {
         onContextLoss: event,
         onRemoveTextureAtlasCanvas: event,
       },
+      container = document.createElement("div"),
       renderer = new RendererAddon(
+        container,
         () => canvas,
         () => webgl,
       ),
@@ -133,18 +137,29 @@ describe("Smooth resize", () => {
         .fn<(cols: number, rows: number) => Promise<void>>()
         .mockResolvedValue(undefined),
       emulator = new XtermTerminalEmulator(
-        document.createElement("div"),
-        vi.fn(() => ({
-          kill: vi.fn(),
-          onExit: Promise.resolve(0),
+        container,
+        vi.fn((): Pseudoterminal => ({
+          kill: vi.fn(() => {
+            exit.resolve(0);
+          }),
+          onExit: exit.promise,
           pipe: options.pipe ?? vi.fn().mockResolvedValue(undefined),
           ...(options.resizable === false ? {} : { resize }),
           resizeIsAcknowledged: backend === "conpty",
-          ...(backend === "conpty" ? { resizeRepaints: true } : {}),
+          ...(backend === "conpty"
+            ? { resizeRepaints: true, win32Backend: "conpty" }
+            : {}),
           ...(backend === "unix" ? { resizeSignalsChange: true } : {}),
         })),
         undefined,
-        undefined,
+        backend === "conpty"
+          ? {
+              windowsPty: {
+                backend: "conpty",
+                buildNumber: options.conPtyBuildNumber ?? 26_100,
+              },
+            }
+          : undefined,
         { ...stubAddons(() => size), renderer },
       ),
       enable = vi.spyOn(emulator, "startSmoothResize"),
@@ -243,6 +258,71 @@ describe("Smooth resize", () => {
       await Promise.all([mid, last, repeat]);
     },
   );
+
+  it.each([
+    { screen: "normal", build: 26_100 },
+    { screen: "alternate", build: 26_100 },
+    { screen: "alternate", build: 19_045 },
+  ])(
+    "queues every $screen grid size on ConPTY build $build, including across disable",
+    async ({ screen, build }) => {
+      const session = openSession(true, "conpty", { conPtyBuildNumber: build }),
+        { terminal } = session.emulator,
+        pending = Promise.withResolvers<undefined>(),
+        grids: number[] = [];
+      await session.emulator.pseudoterminal;
+      if (screen === "alternate") await enterAlternate(terminal);
+      await session.report(80);
+      terminal.onResize(({ cols }) => {
+        grids.push(cols);
+      });
+      session.resize.mockReturnValueOnce(pending.promise);
+      const first = session.report(70);
+      await vi.advanceTimersByTimeAsync(100);
+      const second = session.report(60);
+      await vi.advanceTimersByTimeAsync(100);
+      session.disable();
+      const third = session.report(80);
+      await vi.advanceTimersByTimeAsync(100);
+      try {
+        expect(grids).toEqual([70, 60, 80]);
+        expect(session.resize.mock.calls).toEqual([
+          [80, 24],
+          [70, 24],
+        ]);
+      } finally {
+        pending.resolve(undefined);
+      }
+      await Promise.all([first, second, third]);
+      expect(session.resize.mock.calls).toEqual([
+        [80, 24],
+        [70, 24],
+        [60, 24],
+        [80, 24],
+      ]);
+    },
+  );
+
+  it("paints ConPTY's corrected viewport before a smooth resize returns", async () => {
+    const session = openSession(true),
+      { terminal } = session.emulator;
+    await session.emulator.pseudoterminal;
+    await session.report(20, 5);
+    await write(
+      terminal,
+      `${["a", "b", "c", "d", "e"].map((char) => char.repeat(15)).join("\r\n")}\r\n> `,
+    );
+    const narrow = session.report(10, 5);
+    await vi.advanceTimersByTimeAsync(200);
+    await narrow;
+    const paint = vi.fn(() => terminal.buffer.normal.cursorY);
+    terminal.onRender(paint);
+
+    const wide = session.report(20, 5);
+    expect(paint).toHaveBeenCalledOnce();
+    expect(paint).toHaveLastReturnedWith(2);
+    await wide;
+  });
 
   it("sends the latest width with a row change on the 100 ms rhythm", async () => {
     const session = openSession(true);
@@ -1032,7 +1112,9 @@ describe("Smooth resize", () => {
   it.each([true, false])(
     "matches ordinary resize acknowledgements with the option off (older write rejects first: %s)",
     async (rejectFirst) => {
-      const session = openSession(false),
+      const session = openSession(false, "conpty", {
+          conPtyBuildNumber: 19_045,
+        }),
         older = Promise.withResolvers<undefined>(),
         newer = Promise.withResolvers<undefined>(),
         error = new Error("older resize failed"),
@@ -1065,7 +1147,7 @@ describe("Smooth resize", () => {
   );
 
   it("forgets the PTY size when the grid resize fails, with the option off", async () => {
-    const session = openSession(false),
+    const session = openSession(false, "conpty", { conPtyBuildNumber: 19_045 }),
       error = new Error("grid resize failed");
     await session.emulator.pseudoterminal;
     await session.report(90, 24, false);
@@ -1077,14 +1159,14 @@ describe("Smooth resize", () => {
     await vi.advanceTimersByTimeAsync(150);
     await session.report(90, 24, false);
     await vi.advanceTimersByTimeAsync(150);
-    // 3.30.1 sends the size again after any failure.
+    // The ordinary path sends the size again after any failure.
     expect(session.resize.mock.calls).toEqual([
       [90, 24],
       [90, 24],
     ]);
   });
 
-  it("a late PTY failure cannot invalidate a newer acknowledgment of the same size", async () => {
+  it("waits for a failed ConPTY write before retrying and acknowledges the retry", async () => {
     const session = openSession(true),
       pending = Promise.withResolvers<undefined>(),
       error = new Error("old size failed");
@@ -1095,9 +1177,13 @@ describe("Smooth resize", () => {
     await vi.advanceTimersByTimeAsync(150);
     const retry = session.report(90);
     await vi.advanceTimersByTimeAsync(100);
-    await retry;
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [90, 24],
+    ]);
     pending.reject(error);
     await first;
+    await retry;
     await session.report(90);
     expect(session.resize.mock.calls).toEqual([
       [80, 24],
@@ -1128,6 +1214,269 @@ describe("Smooth resize", () => {
       ]);
     },
   );
+});
+
+describe("XtermTerminalEmulator history snapshots", () => {
+  function open(restored?: XtermTerminalEmulator.State) {
+    const emulator = new XtermTerminalEmulator(
+        document.createElement("div"),
+        vi.fn((): Pseudoterminal => ({
+          kill: vi.fn(),
+          onExit: Promise.resolve(0),
+          pipe: vi.fn(),
+        })),
+        restored,
+        { cols: 12, rows: 3, scrollback: 4 },
+      ),
+      { terminal } = emulator,
+      addon = emulator.addons.serialize,
+      freshData = addon.serialize.bind(addon),
+      serialize = vi.spyOn(addon, "serialize");
+    onTestFinished(async () => emulator.close());
+
+    function snapshot(): XtermTerminalEmulator.State {
+      const state = emulator.serialize(),
+        { normal } = terminal.buffer;
+      expect(state).toEqual({
+        columns: terminal.cols,
+        data: freshData({ excludeAltBuffer: true, excludeModes: true }),
+        rows: terminal.rows,
+        scrollLine: normal.viewportY === normal.baseY ? -1 : normal.viewportY,
+      });
+      expect(Object.isFrozen(state)).toBe(true);
+      expect(emulator.serialize()).toBe(state);
+      return state;
+    }
+
+    return { emulator, terminal, snapshot, serialize };
+  }
+
+  it("only walks scrollback for terminals that changed between saves", async () => {
+    const idle = open(),
+      busy = open();
+    await writePromise(idle.terminal, "idle history");
+    const saved = idle.snapshot();
+    idle.terminal.select(0, 0, 4);
+    for (const text of ["first\r", "other\r"]) {
+      await writePromise(busy.terminal, text);
+      expect(busy.snapshot().data).toContain(text.trim());
+      expect(idle.snapshot()).toBe(saved);
+    }
+    expect(idle.serialize).toHaveBeenCalledExactlyOnceWith({
+      excludeAltBuffer: true,
+      excludeModes: true,
+    });
+    expect(busy.serialize).toHaveBeenCalledTimes(2);
+  });
+
+  it("reuses the saved history snapshot once replay finishes", async () => {
+    const { emulator, snapshot, serialize } = open({
+      columns: 12,
+      rows: 3,
+      scrollLine: -1,
+      data: "restored\r",
+    });
+    expect(emulator.serialize().data).toBe("");
+    expect(serialize).toHaveBeenCalledTimes(1);
+    await emulator.pseudoterminal;
+    expect(snapshot().data).toContain("restored");
+    expect(serialize).toHaveBeenCalledTimes(2);
+  });
+
+  it("matches fresh history through trimming, buffer switches, reflow and scrolling", async () => {
+    // Give xterm measurable cells so its real viewport can scroll in happy-dom.
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(256);
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(16);
+    const { terminal, snapshot, serialize } = open();
+    await writePromise(terminal, "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n");
+    const full = snapshot();
+    await writePromise(terminal, "7\r\n");
+    expect(snapshot().data).not.toBe(full.data);
+
+    // The normal cursor ends where it started in both mixed-buffer writes.
+    await writePromise(terminal, "first\r\x1b[?1049h");
+    const entered = snapshot();
+    await writePromise(terminal, "alt\r\nscreen\r\noutput\r\n");
+    expect(snapshot()).toBe(entered);
+    expect(serialize).toHaveBeenCalledTimes(3);
+    await writePromise(terminal, "\x1b[?1049lother\r\x1b[?1049h");
+    expect(snapshot().data).toContain("other");
+    await writePromise(terminal, "\x1b[?1049l");
+    snapshot();
+
+    await writePromise(terminal, "a wrapped history line\r\n");
+    snapshot();
+    terminal.resize(8, 4);
+    expect(snapshot().columns).toBe(8);
+    terminal.scrollToTop();
+    expect(snapshot().scrollLine).toBe(0);
+    terminal.scrollToBottom();
+    expect(snapshot().scrollLine).toBe(-1);
+    expect(serialize).toHaveBeenCalledTimes(9);
+  });
+
+  it("refreshes history when increasing scrollback clamps the cursor on a full row", async () => {
+    const { terminal, snapshot } = open(),
+      { normal } = terminal.buffer,
+      row = { baseY: 0, cursorY: 0, length: 3 };
+    await writePromise(terminal, "abcdefghijkl");
+    const before = snapshot();
+    expect(normal).toMatchObject({ ...row, cursorX: 12 });
+
+    terminal.options.scrollback = 5;
+    expect(normal).toMatchObject({ ...row, cursorX: 11 });
+    expect(snapshot().data).not.toBe(before.data);
+  });
+
+  it("drops cleared rows when only the cursor row changes", async () => {
+    const { terminal, snapshot } = open(),
+      { normal } = terminal.buffer;
+    await writePromise(terminal, "a\r\nb\r\nc");
+    const before = snapshot();
+    expect(before.scrollLine).toBe(-1);
+    expect(before.data).toContain("a");
+    expect(normal).toMatchObject({
+      baseY: 0,
+      length: 3,
+      cursorX: 1,
+      cursorY: 2,
+    });
+
+    terminal.clear();
+    expect(normal).toMatchObject({
+      baseY: 0,
+      length: 3,
+      cursorX: 1,
+      cursorY: 0,
+    });
+    const after = snapshot();
+    expect(after.scrollLine).toBe(-1);
+    expect(after.data).not.toContain("a");
+    expect(after.data).toContain("c");
+  });
+
+  it("drops cleared scrollback while the viewport stays pinned to the bottom", async () => {
+    const { terminal, snapshot } = open(),
+      { normal } = terminal.buffer;
+    // Home the cursor on the first visible row so clear() leaves it in place.
+    await writePromise(
+      terminal,
+      "0\r\nold one\r\nold two\r\n3\r\n4\r\nkeep\r\n6\r\n7\x1b[H",
+    );
+    const before = snapshot();
+    expect(normal).toMatchObject({
+      baseY: 4,
+      length: 7,
+      cursorX: 0,
+      cursorY: 0,
+    });
+    expect(before.scrollLine).toBe(-1);
+    expect(before.data).toContain("old one");
+    expect(before.data).toContain("old two");
+
+    terminal.clear();
+    expect(normal).toMatchObject({
+      baseY: 0,
+      length: 3,
+      cursorX: 0,
+      cursorY: 0,
+    });
+    const after = snapshot();
+    expect(after).not.toBe(before);
+    expect(after.scrollLine).toBe(-1);
+    expect(after.data).not.toContain("old");
+    expect(after.data).toContain("keep");
+  });
+
+  it.each([
+    ["foreground", "\x1b[31m", "\x1b[39m"],
+    ["background", "\x1b[44m", "\x1b[49m"],
+    ["curly underline", "\x1b[4:3m", "\x1b[24m"],
+    [
+      "open OSC 8 link",
+      "\x1b]8;id=test;https://example.org\x07",
+      "\x1b]8;;\x07",
+    ],
+  ])(
+    "tracks the shared cursor style (%s) while ignoring alternate-screen text",
+    async (_style, apply, clear) => {
+      const { terminal, snapshot, serialize } = open();
+      await writePromise(terminal, "shell\x1b[?1049h");
+      const shell = snapshot();
+      await writePromise(terminal, `${apply}text`);
+      const styled = snapshot();
+      expect(styled.data).not.toBe(shell.data);
+      // The redraw returns to the same attributes before the next save.
+      await writePromise(terminal, `${clear}plain${apply}styled`);
+      expect(snapshot()).toBe(styled);
+      await writePromise(terminal, "\x1b[?1049l");
+      expect(snapshot()).toEqual(shell);
+      expect(serialize).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("tracks the changed hyperlink underline after restoring the alternate-screen cursor", async () => {
+    const { terminal, snapshot } = open();
+    await writePromise(
+      terminal,
+      "shell\x1b[?1049h\x1b]8;id=a;https://example.org\x07\x1b7",
+    );
+    const linked = snapshot();
+    // Restoring the cursor restores fg and bg, but leaves the link closed.
+    await writePromise(terminal, "\x1b]8;;\x07\x1b8");
+    expect(snapshot().data).not.toBe(linked.data);
+  });
+
+  it.each(["normal", "alternate"])(
+    "drops the last normal row after shrinking and growing with the %s buffer active",
+    async (buffer) => {
+      const { terminal, snapshot } = open(),
+        { cols, rows } = terminal;
+      await writePromise(terminal, "top\r\n\r\nbelow\x1b[2A");
+      if (buffer === "alternate") await writePromise(terminal, "\x1b[?1049h");
+      expect(terminal.buffer.active.type).toBe(buffer);
+      const before = snapshot();
+      expect(before.data).toContain("below");
+
+      terminal.resize(cols, rows - 1);
+      terminal.resize(cols, rows);
+      const after = snapshot();
+      expect(after).not.toBe(before);
+      expect(after.data).not.toContain("below");
+    },
+  );
+
+  it("refreshes after a synchronous reset with identical cursor and buffer dimensions", async () => {
+    const { terminal, snapshot } = open();
+    await writePromise(terminal, "erase me\r");
+    expect(snapshot().data).toContain("erase me");
+    terminal.reset();
+    expect(snapshot().data).toBe("");
+  });
+
+  it("observes an in-place edit in the callback of a non-empty write before onWriteParsed fires", async () => {
+    const { emulator, terminal, snapshot } = open();
+    await writePromise(terminal, "first\r");
+    const before = snapshot(),
+      during = await new Promise<XtermTerminalEmulator.State>((resolve) => {
+        terminal.write("other\r", () => {
+          resolve(emulator.serialize());
+        });
+      });
+    expect(during.data).not.toBe(before.data);
+    expect(during).toEqual(snapshot());
+  });
+
+  it("detects normal scrollback trimmed by a live option change on the alternate screen", async () => {
+    const { terminal, snapshot } = open();
+    await writePromise(
+      terminal,
+      "one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1049h",
+    );
+    expect(snapshot().data).toContain("one");
+    terminal.options.scrollback = 0;
+    expect(snapshot().data).not.toContain("one");
+  });
 });
 
 describe("XtermTerminalEmulator lifecycle", () => {
@@ -1892,6 +2241,248 @@ describe("XtermTerminalEmulator lifecycle", () => {
       ]);
     } finally {
       pending.resolve(undefined);
+      vi.useRealTimers();
+      await emulator.close(false);
+    }
+  });
+});
+
+describe("XtermTerminalEmulator on ConPTY", () => {
+  const conPtyOptions = {
+    windowsPty: { backend: "conpty", buildNumber: 26100 },
+  } as const;
+
+  function conPtyEmulator(
+    dimensions: () => StubDimensions,
+    resize: Pseudoterminal["resize"],
+    win32Backend: Pseudoterminal["win32Backend"] = "conpty",
+    consoleHost?: Pseudoterminal["consoleHost"],
+    exit = Promise.withResolvers<number>(),
+  ): XtermTerminalEmulator<StubAddons> {
+    return new XtermTerminalEmulator(
+      document.createElement("div"),
+      vi.fn((): Pseudoterminal => ({
+        consoleHost,
+        // The shell runs until the terminal kills it.
+        kill: vi.fn(() => {
+          exit.resolve(0);
+        }),
+        onExit: exit.promise,
+        pipe: vi.fn(),
+        resize,
+        resizeIsAcknowledged: true,
+        win32Backend,
+      })),
+      undefined,
+      conPtyOptions,
+      stubAddons(dimensions),
+    );
+  }
+
+  async function resized(
+    emulator: XtermTerminalEmulator<StubAddons>,
+    required = true,
+  ): Promise<unknown> {
+    const resizing = emulator.resize(required).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1_000);
+    return resizing;
+  }
+
+  it("sends ConPTY every size the terminal took, one after another", async () => {
+    const dimensions = vi.fn(() => ({ cols: 100, rows: 24 })),
+      pending = Promise.withResolvers<undefined>(),
+      resize = vi
+        .fn<NonNullable<Pseudoterminal["resize"]>>()
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValue(undefined),
+      emulator = conPtyEmulator(dimensions, resize);
+    await emulator.pseudoterminal;
+    vi.useFakeTimers();
+    try {
+      const first = emulator.resize();
+      await vi.advanceTimersByTimeAsync(1_000);
+      dimensions.mockReturnValue({ cols: 60, rows: 24 });
+      const second = emulator.resize();
+      await vi.advanceTimersByTimeAsync(1_000);
+      dimensions.mockReturnValue({ cols: 90, rows: 24 });
+      const third = emulator.resize();
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      // ConPTY reflows at every size: none is skipped or sent early.
+      expect(emulator.terminal.cols).toBe(90);
+      expect(resize.mock.calls).toEqual([[100, 24]]);
+      pending.resolve(undefined);
+      await Promise.all([first, second, third]);
+      expect(resize.mock.calls).toEqual([
+        [100, 24],
+        [60, 24],
+        [90, 24],
+      ]);
+    } finally {
+      pending.resolve(undefined);
+      vi.useRealTimers();
+      await emulator.close(false);
+    }
+  });
+
+  it.each([true, false])(
+    "catches ConPTY up after a failed resize (required: %s)",
+    async (required) => {
+      vi.spyOn(console, "debug").mockImplementation(vi.fn());
+      const dimensions = vi.fn(() => ({ cols: 100, rows: 24 })),
+        error = new Error("resize failed"),
+        resize = vi
+          .fn<NonNullable<Pseudoterminal["resize"]>>()
+          .mockRejectedValueOnce(error)
+          .mockResolvedValue(undefined),
+        emulator = conPtyEmulator(dimensions, resize);
+      await emulator.pseudoterminal;
+      vi.useFakeTimers();
+      try {
+        expect(await resized(emulator, required)).toBe(
+          required ? error : undefined,
+        );
+        // The terminal keeps its size; ConPTY gets it on the next resize.
+        expect(await resized(emulator)).toBeUndefined();
+        expect(await resized(emulator)).toBeUndefined();
+        expect(resize.mock.calls).toEqual([
+          [100, 24],
+          [100, 24],
+        ]);
+      } finally {
+        vi.useRealTimers();
+        await emulator.close(false);
+      }
+    },
+  );
+
+  it.each([
+    { cursorY: 2, win32Backend: "conpty" },
+    { cursorY: 4, win32Backend: "legacy" },
+  ] as const)(
+    "puts the cursor on row $cursorY after a narrow and wide drag on $win32Backend",
+    async ({ cursorY, win32Backend }) => {
+      const dimensions = vi.fn(() => ({ cols: 20, rows: 5 })),
+        resize = vi.fn().mockResolvedValue(undefined),
+        emulator = conPtyEmulator(dimensions, resize, win32Backend),
+        { terminal } = emulator;
+      await emulator.pseudoterminal;
+      vi.useFakeTimers();
+      try {
+        await resized(emulator);
+        await new Promise<void>((resolve) => {
+          terminal.write(
+            `${["a", "b", "c", "d", "e"].map((char) => char.repeat(15)).join("\r\n")}\r\n> `,
+            resolve,
+          );
+          void vi.advanceTimersByTimeAsync(100);
+        });
+        dimensions.mockReturnValue({ cols: 10, rows: 5 });
+        await resized(emulator);
+        dimensions.mockReturnValue({ cols: 20, rows: 5 });
+        await resized(emulator);
+
+        // ConPTY's cursor is on row 2: the next line it writes goes there.
+        expect(terminal.buffer.normal.cursorY).toBe(cursorY);
+        expect(
+          terminal.buffer.normal
+            .getLine(terminal.buffer.normal.baseY + cursorY)
+            ?.translateToString(true),
+        ).toBe("> ");
+      } finally {
+        vi.useRealTimers();
+        await emulator.close(false);
+      }
+    },
+  );
+
+  it.each([
+    { engine: "conhost", top: "A".repeat(15) },
+    { engine: "openconsole", top: "AAAAA" },
+  ] as const)(
+    "moves a line ConPTY cut short off the top row only on conhost: $engine",
+    async ({ engine, top }) => {
+      const dimensions = vi.fn(() => ({ cols: 20, rows: 5 })),
+        resize = vi.fn().mockResolvedValue(undefined),
+        emulator = conPtyEmulator(
+          dimensions,
+          resize,
+          "conpty",
+          Promise.resolve({ detail: null, engine, fallback: null, path: null }),
+        ),
+        { terminal } = emulator;
+      await emulator.pseudoterminal;
+      vi.useFakeTimers();
+      try {
+        await resized(emulator);
+        await new Promise<void>((resolve) => {
+          terminal.write(
+            `Z\r\nY\r\n${"A".repeat(25)}\r\n${"B".repeat(15)}\r\n> `,
+            resolve,
+          );
+          void vi.advanceTimersByTimeAsync(100);
+        });
+        dimensions.mockReturnValue({ cols: 10, rows: 5 });
+        await resized(emulator);
+        dimensions.mockReturnValue({ cols: 20, rows: 5 });
+        await resized(emulator);
+
+        // ConPTY's top line is the last 15 As: its repaint would write them
+        // over the row. On conhost the whole line is above it already, and
+        // the row holds ConPTY's 15 As.
+        const { normal } = terminal.buffer;
+        expect(normal.getLine(normal.baseY)?.translateToString(true)).toBe(top);
+        expect(normal.getLine(normal.baseY - 1)?.translateToString(true)).toBe(
+          engine === "conhost" ? "AAAAA" : "A".repeat(20),
+        );
+        expect(normal.cursorY).toBe(2);
+      } finally {
+        vi.useRealTimers();
+        await emulator.close(false);
+      }
+    },
+  );
+
+  it("resizes as xterm.js does once the shell exited", async () => {
+    const dimensions = vi.fn(() => ({ cols: 20, rows: 5 })),
+      resize = vi.fn().mockResolvedValue(undefined),
+      exit = Promise.withResolvers<number>(),
+      emulator = conPtyEmulator(
+        dimensions,
+        resize,
+        "conpty",
+        Promise.resolve({
+          detail: null,
+          engine: "conhost",
+          fallback: null,
+          path: null,
+        }),
+        exit,
+      ),
+      { terminal } = emulator;
+    await emulator.pseudoterminal;
+    exit.resolve(0);
+    await exit.promise;
+    vi.useFakeTimers();
+    try {
+      await resized(emulator);
+      await new Promise<void>((resolve) => {
+        terminal.write(
+          `Z\r\nY\r\n${"A".repeat(25)}\r\n${"B".repeat(15)}\r\n> `,
+          resolve,
+        );
+        void vi.advanceTimersByTimeAsync(100);
+      });
+      dimensions.mockReturnValue({ cols: 10, rows: 5 });
+      await resized(emulator);
+      dimensions.mockReturnValue({ cols: 20, rows: 5 });
+      await resized(emulator);
+
+      // No ConPTY reflows or repaints: the rows stay where xterm.js put them.
+      const { normal } = terminal.buffer;
+      expect(normal.getLine(normal.baseY)?.translateToString(true)).toBe("Y");
+      expect(normal.cursorY).toBe(4);
+    } finally {
       vi.useRealTimers();
       await emulator.close(false);
     }

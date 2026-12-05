@@ -18,6 +18,7 @@ import type {
   ITerminalOptions,
   Terminal,
 } from "@xterm/xterm";
+import get from "es-toolkit/compat/get";
 import { noop, throttle } from "es-toolkit/function";
 import type { ChildProcessByStdio } from "node:child_process";
 import type { AsyncOrSync } from "ts-essentials";
@@ -30,6 +31,7 @@ import {
   TERMINAL_PTY_SETTLE_WAIT,
 } from "../magic.js";
 import { spawnPromise } from "../utils.js";
+import { ConPtyReflow } from "./conpty-reflow.js";
 import type { RendererAddon } from "./emulator-addons.js";
 import { applyEnv } from "./environment.js";
 import { ConPtyControlError, type Pseudoterminal } from "./pseudoterminal.js";
@@ -59,6 +61,43 @@ export const SUPPORTS_EXTERNAL_TERMINAL_EMULATOR = importable(
 export interface ExternalTerminalSpawnOptions {
   readonly cwd?: string | undefined;
   readonly environment?: readonly (readonly [string, string])[] | undefined;
+}
+
+/** An addons.serialize override must depend only on state covered by the cache key. */
+interface HistorySnapshot {
+  readonly state: XtermTerminalEmulator.State;
+  readonly baseY: number;
+  readonly length: number;
+  readonly cursorX: number;
+  readonly cursorY: number;
+  readonly writeKey: string;
+}
+
+/**
+ * An unknown xterm representation falls back to fresh serialization.
+ * Do not call serialize() synchronously from an empty chunk's write callback
+ * or from an xterm event listener during reset().
+ */
+function historyWriteKey(terminal: Terminal): string | undefined {
+  const core: unknown = get(terminal, ["_core"]);
+  if (terminal.buffer.active.type === "normal") {
+    // A non-empty chunk still counts as pending during its write callback,
+    // so the callback sees fresh output before onWriteParsed fires.
+    return get(core, ["_writeBuffer", "_pendingData"]) === 0
+      ? "normal"
+      : undefined;
+  }
+  // SerializeAddon 0.14 appends the current SGR even with both exclusions.
+  // These attributes are shared by the normal and alternate screens.
+  const attrs: unknown = get(core, ["_inputHandler", "_curAttrData"]),
+    fg: unknown = get(attrs, ["fg"]),
+    bg: unknown = get(attrs, ["bg"]),
+    extended: unknown = get(attrs, ["extended", "ext"]);
+  return typeof fg === "number" &&
+    typeof bg === "number" &&
+    typeof extended === "number"
+    ? `${String(fg)}/${String(bg)}/${String(extended)}`
+    : undefined;
 }
 
 export async function spawnExternalTerminalEmulator(
@@ -175,6 +214,8 @@ class SmoothResize {
     private readonly pty: Pseudoterminal,
     private readonly ptySize: PTYSize,
     public mode: RendererAddon.RendererOption,
+    private readonly resizeGrid: (cols: number, rows: number) => void,
+    private readonly resizeConPty?: () => Promise<void>,
   ) {
     const listeners: IDisposable[] = [];
     this.#listeners = listeners;
@@ -223,7 +264,7 @@ class SmoothResize {
 
   get #inStep(): boolean {
     // ConPTY lays out output at the PTY's size on both screens.
-    // Send each grid change to the host before the grid can advance again.
+    // Queue each grid change for the host at the cadence of the fits.
     return this.pty.resizeRepaints === true;
   }
 
@@ -261,7 +302,7 @@ class SmoothResize {
     if (changed || this.#gridAt === -Infinity)
       this.#gridAt = self.performance.now();
     try {
-      this.terminal.resize(grid.cols, grid.rows);
+      this.resizeGrid(grid.cols, grid.rows);
     } catch (error) {
       for (const request of this.#reports.splice(0)) request.reject(error);
       return;
@@ -277,6 +318,11 @@ class SmoothResize {
     )
       return;
     self.clearTimeout(this.#ptyTimer);
+    if (this.resizeConPty && this.pty.resize) {
+      // The queue must see even a return to the last acknowledged size.
+      this.#settleReports(this.resizeConPty);
+      return;
+    }
     const { terminal, pty, ptySize } = this,
       { cols, rows } = terminal,
       alternate = terminal.buffer.active.type === "alternate",
@@ -383,7 +429,7 @@ class SmoothResize {
       ) {
         this.#nudge(cols, rows);
         restoring = true;
-      } else if (this.pty.resizeRepaints) {
+      } else if (this.pty.resizeRepaints && !this.resizeConPty) {
         // A grid change outside this resizer can leave ConPTY behind.
         // Have the ordinary resizer send the handoff size even after a late ack.
         this.ptySize.last = undefined;
@@ -413,7 +459,7 @@ export class XtermTerminalEmulator<A> {
         epoch: number,
       ) => {
         try {
-          if (epoch === this.#resizeEpoch) this.terminal.resize(columns, rows);
+          if (epoch === this.#resizeEpoch) this.#resizeGrid(columns, rows);
           resolve();
         } catch (error) {
           reject(error);
@@ -443,9 +489,14 @@ export class XtermTerminalEmulator<A> {
               // The xterm resize lands before the backend resize.
               await xtermReady;
               const pty = await this.pseudoterminal;
+              if (epoch !== this.#resizeEpoch || signal?.aborted) return;
               if (
-                epoch === this.#resizeEpoch &&
-                !signal?.aborted &&
+                pty.resize &&
+                (this.#conPtyReflow.correcting || this.#trackUncorrectedConPty)
+              ) {
+                writing = true;
+                await this.#resizeConPty(pty);
+              } else if (
                 pty.resize &&
                 (pty.resizeIsAcknowledged !== true ||
                   !this.#ptySize.confirmed ||
@@ -460,7 +511,7 @@ export class XtermTerminalEmulator<A> {
                 );
               }
             } catch (error) {
-              // As in 3.30.1, a failure before the write also forgets the size.
+              // A failure before the write also forgets the acknowledged size.
               if (!writing && epoch === this.#resizeEpoch)
                 this.#ptySize.confirmed = false;
               if (mustResizePseudoterminal) {
@@ -493,6 +544,12 @@ export class XtermTerminalEmulator<A> {
     readonly done: Promise<void>;
     readonly cancel: () => void;
   };
+  #snapshot: HistorySnapshot | undefined;
+  readonly #conPtyReflow: ConPtyReflow;
+  /** ConPTY resizes, one after another. */
+  #conPtyResizes: Promise<void> = Promise.resolve();
+  #drainingSmoothConPty = false;
+  #resizePaint?: { flush?: () => void };
   readonly #opening = new AbortController();
   readonly #opened: Promise<Pseudoterminal>;
   readonly #ptyExit: Promise<void>;
@@ -511,6 +568,20 @@ export class XtermTerminalEmulator<A> {
     this.terminal = new xterm.Terminal(options);
     this.terminal.open(element);
     const { terminal } = this;
+    const invalidate = (): void => {
+        this.#snapshot = undefined;
+      },
+      invalidateNormal = (): void => {
+        if (this.#snapshot && terminal.buffer.active.type === "normal") {
+          invalidate();
+        }
+      };
+    terminal.onWriteParsed(invalidateNormal);
+    // Shrinking can discard lines below the cursor even if the cached size is restored.
+    terminal.onResize(invalidate);
+    // Includes reset() and switches in the middle of a single parsed write.
+    terminal.buffer.onBufferChange(invalidate);
+    this.#conPtyReflow = new ConPtyReflow(terminal);
 
     const addons0 = Object.assign(
       {
@@ -550,6 +621,16 @@ export class XtermTerminalEmulator<A> {
     this.pseudoterminal = this.#opened.then(async (pty0) => {
       await pty0.pipe(terminal);
       this.#readyPTY = pty0;
+      if (this.#running) {
+        // ConPTY's screen now follows the terminal's.
+        this.#conPtyReflow.active = pty0.win32Backend === "conpty";
+      }
+      void pty0.consoleHost?.then(({ engine }) => {
+        if (this.#conPtyReflow.active) {
+          // The console host built into Windows repaints after every resize.
+          this.#conPtyReflow.repaints = engine === "conhost";
+        }
+      }, noop);
       return pty0;
     });
     this.pseudoterminal.catch(noop);
@@ -560,6 +641,9 @@ export class XtermTerminalEmulator<A> {
       })
       .finally(() => {
         this.#running = false;
+        // ConPTY is gone: nothing repaints or reflows the screen any more.
+        this.#conPtyReflow.active = false;
+        this.#conPtyReflow.repaints = false;
       })
       .catch(noop);
   }
@@ -597,6 +681,7 @@ export class XtermTerminalEmulator<A> {
     }
     // Piping may still attach listeners and addons; join it before disposal.
     await this.pseudoterminal.catch(noop);
+    this.#conPtyReflow.dispose();
     // Dispose outer addons before xterm.
     for (const addon of Object.values(this.addons).reverse()) {
       try {
@@ -661,18 +746,28 @@ export class XtermTerminalEmulator<A> {
         // Legacy ConHost cannot repair output drawn while xterm is ahead.
         if (!pty.resizeRepaints && !pty.resizeSignalsChange) return;
         try {
-          unwatch = renderer.watchResize((mode) => {
-            if (this.#stopSmoothResize !== stop) return;
-            if (mode === undefined) leave();
-            else if (this.#smoothResize) this.#smoothResize.mode = mode;
-            else
-              this.#smoothResize = new SmoothResize(
-                this.terminal,
-                pty,
-                this.#ptySize,
-                mode,
-              );
-          });
+          unwatch = renderer.watchResize(
+            (mode) => {
+              if (this.#stopSmoothResize !== stop) return;
+              if (mode === undefined) leave();
+              else if (this.#smoothResize) this.#smoothResize.mode = mode;
+              else
+                this.#smoothResize = new SmoothResize(
+                  this.terminal,
+                  pty,
+                  this.#ptySize,
+                  mode,
+                  this.#resizeGrid,
+                  pty.win32Backend === "conpty"
+                    ? () => this.#resizeConPty(pty)
+                    : undefined,
+                );
+            },
+            (paint) => {
+              if (this.#resizePaint) this.#resizePaint.flush = paint;
+              else paint();
+            },
+          );
         } catch (error) {
           this.#logResize(error);
           leave();
@@ -811,6 +906,78 @@ export class XtermTerminalEmulator<A> {
     ]);
   }
 
+  get #trackUncorrectedConPty(): boolean {
+    // Older builds still take every smooth fit. Finish delivering those
+    // sizes when the experiment is disabled during a write.
+    return (
+      this.#conPtyReflow.active &&
+      (this.#stopSmoothResize !== undefined || this.#drainingSmoothConPty)
+    );
+  }
+
+  readonly #resizeGrid = (columns: number, rows: number): void => {
+    const reflow = this.#conPtyReflow,
+      track = this.#trackUncorrectedConPty;
+    if (
+      track &&
+      (columns !== this.terminal.cols || rows !== this.terminal.rows)
+    )
+      this.#drainingSmoothConPty = true;
+    if (!this.#smoothResize || !reflow.correcting) {
+      reflow.resize(columns, rows, track);
+      return;
+    }
+    // Paint the final viewport, including the cursor correction and guard rows.
+    const paint: { flush?: () => void } = {};
+    this.#resizePaint = paint;
+    try {
+      reflow.resize(columns, rows);
+    } finally {
+      this.#resizePaint = undefined;
+    }
+    paint.flush?.();
+  };
+
+  /**
+   * Send ConPTY every size the terminal took, in the order it took them.
+   * ConPTY reflows its screen at each size, and the terminal moved its cursor
+   * to the row ConPTY puts its own on, so ConPTY must take the same steps.
+   */
+  async #resizeConPty(pty: Pseudoterminal): Promise<void> {
+    if (this.#stopSmoothResize && this.#conPtyReflow.active)
+      this.#drainingSmoothConPty = true;
+    const run = this.#conPtyResizes.then(async () => {
+      const reflow = this.#conPtyReflow,
+        sizes = reflow.takeSizes(),
+        { cols, rows } = this.terminal,
+        last = sizes.at(-1),
+        inStep = last
+          ? last[0] === cols && last[1] === rows
+          : this.#ptySize.confirmed && this.#ptySize.matches(cols, rows);
+      if (!inStep) {
+        // ConPTY missed a size, after a failed resize: it jumps to this one.
+        sizes.push([cols, rows]);
+        reflow.invalidate();
+      }
+      for (const [columns, rows0] of sizes) {
+        try {
+          await this.#ptySize.write(pty, columns, rows0);
+        } catch (error) {
+          reflow.invalidate();
+          throw error;
+        }
+      }
+    });
+    const settled = run.catch(noop);
+    this.#conPtyResizes = settled;
+    try {
+      await run;
+    } finally {
+      if (this.#conPtyResizes === settled && !this.#conPtyReflow.hasSizes)
+        this.#drainingSmoothConPty = false;
+    }
+  }
+
   public reopen(): void {
     const { element, terminal } = this;
     // Unnecessary: terminal.element?.remove()
@@ -818,22 +985,43 @@ export class XtermTerminalEmulator<A> {
   }
 
   public serialize(): XtermTerminalEmulator.State {
-    const { normal } = this.terminal.buffer;
-    let scrollLine = normal.viewportY;
-
-    if (scrollLine === normal.baseY) {
-      scrollLine = XtermTerminalEmulator.State.SCROLL_LINE_BOTTOM;
+    const { terminal } = this,
+      { cols: columns, rows, buffer } = terminal,
+      { baseY, length, cursorX, cursorY, viewportY } = buffer.normal,
+      scrollLine =
+        viewportY === baseY
+          ? XtermTerminalEmulator.State.SCROLL_LINE_BOTTOM
+          : viewportY,
+      writeKey = historyWriteKey(terminal),
+      cached = this.#snapshot;
+    if (
+      cached &&
+      cached.state.columns === columns &&
+      cached.state.rows === rows &&
+      cached.state.scrollLine === scrollLine &&
+      cached.baseY === baseY &&
+      cached.length === length &&
+      cached.cursorX === cursorX &&
+      cached.cursorY === cursorY &&
+      cached.writeKey === writeKey
+    ) {
+      return cached.state;
     }
 
-    return deepFreeze({
-      columns: this.terminal.cols,
+    const state = deepFreeze({
+      columns,
       data: this.addons.serialize.serialize({
         excludeAltBuffer: true,
         excludeModes: true,
       }),
-      rows: this.terminal.rows,
+      rows,
       scrollLine,
     });
+    this.#snapshot =
+      writeKey === undefined
+        ? undefined
+        : { state, baseY, length, cursorX, cursorY, writeKey };
+    return state;
   }
 }
 export namespace XtermTerminalEmulator {
