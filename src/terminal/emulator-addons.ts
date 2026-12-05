@@ -1775,19 +1775,28 @@ interface WebglLoss {
   readonly otherPaneAt: number;
 }
 
+interface WebglRetry {
+  readonly pane: WeakRef<RendererAddon>;
+  readonly at: number;
+}
+
 export class RendererAddon implements ITerminalAddon {
   // Give a full round of 16 context evictions at xterm's 3 s restore timeout
   // time to settle before any visible pane earns another immediate retry.
   static readonly #WEBGL_STABILITY_MS = 120_000;
+  // Chromium allows 16 contexts per renderer process on desktop.
   static readonly #WEBGL_CONTEXT_LIMIT = 16;
+  // xterm reports a context loss 3 s after Chromium evicts the context. A loss
+  // reported later than this after a retry was not caused by that retry.
+  static readonly #RETRY_EVICTION_REPORT_MS = 5_000;
   // A retry can evict another pane's context. Share only the accounting,
   // so a loss in any window is visible without retaining the terminal DOM.
   static readonly #liveWebglPanes = new Set<WeakRef<RendererAddon>>();
   static #lastLoss: WebglLoss | null = null;
   // An outside context can leave fewer than 16 slots. A neighbor losing WebGL
-  // while a replacement is settling is evidence that the slot was occupied.
+  // just after a retry allocated is evidence that the slot was occupied.
   static #deferredCapacity: number = RendererAddon.#WEBGL_CONTEXT_LIMIT;
-  static #lastRetry: WeakRef<RendererAddon> | null = null;
+  static #lastRetry: WebglRetry | null = null;
   static readonly #waitingForCapacity = new Set<WeakRef<RendererAddon>>();
 
   public renderer: CanvasAddon | WebglAddon | null = null;
@@ -1830,7 +1839,7 @@ export class RendererAddon implements ITerminalAddon {
       }
     } else if (this.#visibility === "hidden") {
       this.#visibility = "shown";
-      if (this.#hasLostWebglContext()) this.#onContextLoss();
+      if (this.#hasLostWebglContext()) this.#onContextLoss(true);
       else if (this.#retryWebglOnShow) this.#load("webgl");
     }
   }
@@ -1933,8 +1942,10 @@ export class RendererAddon implements ITerminalAddon {
    *
    * A limit learned below 16 from an outside context stays until no pane
    * holds WebGL: with hidden panes yielding, no pane allocates past it, so
-   * nothing shows that the slot came free. Not probed for: Chromium evicts
-   * the context that drew least recently, often an idle terminal in view.
+   * nothing shows that the slot came free. It rises earlier only when more
+   * panes than the limit are in view and one of them releases its context.
+   * Not probed for: Chromium evicts the context that drew least recently,
+   * often an idle terminal in view.
    */
   static #makeRoom(pane: RendererAddon): boolean {
     if (this.#liveWebglPanes.size < this.#deferredCapacity) return true;
@@ -1949,7 +1960,8 @@ export class RendererAddon implements ITerminalAddon {
   /**
    * Returns the hidden pane holding a WebGL context that was shown least
    * recently, other than `except`; the oldest context among equals. `null`
-   * if every holder is in view.
+   * if every holder is in view. A context that Chromium has already dropped
+   * frees no slot, so its pane is skipped until xterm reports the loss.
    */
   static #leastRecentlyShownHolder(
     except: RendererAddon | null,
@@ -1963,7 +1975,8 @@ export class RendererAddon implements ITerminalAddon {
         pane !== except &&
         pane.#visibility === "hidden" &&
         (found === null || pane.#lastShownAt < found.#lastShownAt) &&
-        !pane.#hasSize()
+        !pane.#hasSize() &&
+        !pane.#hasLostWebglContext()
       ) {
         found = pane;
       }
@@ -1994,11 +2007,21 @@ export class RendererAddon implements ITerminalAddon {
     });
   }
 
-  #onContextLoss(): void {
+  /**
+   * @param onShow - The loss was found as the pane was shown. Like a show
+   * after a loss reported while hidden, it retries without waiting for the
+   * quiet window.
+   */
+  #onContextLoss(onShow = false): void {
     const at = performance.now(),
       otherPaneAt = this.#otherPaneLossAt(),
       live = RendererAddon.#liveWebglPanes,
-      retry = RendererAddon.#lastRetry?.deref();
+      lastRetry = RendererAddon.#lastRetry,
+      retry =
+        lastRetry !== null &&
+        at - lastRetry.at <= RendererAddon.#RETRY_EVICTION_REPORT_MS
+          ? lastRetry.pane.deref()
+          : undefined;
     live.delete(this.#pane);
     if (retry && retry !== this && retry.#visibility === "retried") {
       RendererAddon.#deferredCapacity = Math.min(
@@ -2013,7 +2036,7 @@ export class RendererAddon implements ITerminalAddon {
     const quietIn = otherPaneAt + RendererAddon.#WEBGL_STABILITY_MS - at;
     if (
       this.#visibility === "shown" &&
-      quietIn <= 0 &&
+      (onShow || quietIn <= 0) &&
       (live.size < RendererAddon.#WEBGL_CONTEXT_LIMIT ||
         RendererAddon.#leastRecentlyShownHolder(this) !== null)
     ) {
@@ -2021,9 +2044,13 @@ export class RendererAddon implements ITerminalAddon {
     } else {
       this.#retryWebglOnShow = true;
       this.#load("canvas");
-      if (this.#visibility === "shown" && this.renderer) {
+      if (this.#visibility !== "hidden" && this.renderer) {
+        // Retry when the quiet window ends. After a full pool, or a lost
+        // replacement, wait two minutes at least: one retry per two minutes.
         this.#scheduleDeferredRetry(
-          quietIn > 0 ? quietIn : RendererAddon.#WEBGL_STABILITY_MS,
+          this.#visibility === "retried" || quietIn <= 0
+            ? Math.max(quietIn, RendererAddon.#WEBGL_STABILITY_MS)
+            : quietIn,
         );
       }
     }
@@ -2040,7 +2067,7 @@ export class RendererAddon implements ITerminalAddon {
       live.has(this.#pane) &&
       (when === "deferred" || live.size >= RendererAddon.#deferredCapacity)
     ) {
-      RendererAddon.#lastRetry = this.#pane;
+      RendererAddon.#lastRetry = { at: performance.now(), pane: this.#pane };
     }
   }
 
@@ -2126,10 +2153,11 @@ export class RendererAddon implements ITerminalAddon {
       renderer?.dispose();
     } catch (error) {
       activeSelf(this.container).console.warn(error);
-      // Disposal can fail before xterm detaches its rendering surfaces.
-      for (const canvas of canvases) canvas.remove();
     } finally {
       for (const canvas of canvases) {
+        // xterm leaves its rendering surfaces attached when disposal fails,
+        // and addon-webgl when its renderer failed to activate.
+        canvas.remove();
         try {
           canvas
             .getContext("webgl2")

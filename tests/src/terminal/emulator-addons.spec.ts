@@ -7732,7 +7732,7 @@ describe("RendererAddon", () => {
     },
   );
 
-  it("retries a visible loss once and stays on canvas through ordinary resizes", () => {
+  it("retries a visible loss at once, and a second loss after two quiet minutes", () => {
     vi.useFakeTimers();
     const { addon, canvas, loss, webgl } = setup();
     addon.use("webgl");
@@ -7747,20 +7747,41 @@ describe("RendererAddon", () => {
     expect(webgl).toHaveBeenCalledTimes(2);
     expect(addon.renderer).toBe(canvas.mock.results[0]?.value);
 
-    vi.advanceTimersByTime(120_000);
+    // Ordinary resizes do not retry; the end of the two minutes does.
+    vi.advanceTimersByTime(119_999);
     addon.setVisible(true);
     expect(webgl).toHaveBeenCalledTimes(2);
     expect(addon.renderer).toBe(canvas.mock.results[0]?.value);
-
-    addon.setVisible(false);
-    addon.setVisible(true);
+    vi.advanceTimersByTime(1);
     expect(webgl).toHaveBeenCalledTimes(3);
+    expect(addon.renderer).toBe(webgl.mock.results[2]?.value);
+
     addon.setVisible(false);
     addon.setVisible(true);
     expect(webgl).toHaveBeenCalledTimes(3);
     expect(addon.renderer).toBe(webgl.mock.results[2]?.value);
     loss();
     expect(webgl).toHaveBeenCalledTimes(4);
+  });
+
+  it("retries a pane in view whose context keeps being lost once every two minutes", () => {
+    vi.useFakeTimers();
+    const { addon, canvas, loss, webgl } = setup();
+    addon.use("webgl");
+    addon.setVisible(true);
+    loss();
+    expect(webgl).toHaveBeenCalledTimes(2);
+    for (let round = 0; round < 5; ++round) {
+      vi.advanceTimersByTime(1_000);
+      loss();
+      expect(addon.renderer).toBe(canvas.mock.results.at(-1)?.value);
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(119_999);
+      expect(webgl).toHaveBeenCalledTimes(2 + round);
+      vi.advanceTimersByTime(1);
+      expect(webgl).toHaveBeenCalledTimes(3 + round);
+      expect(addon.renderer).toBe(webgl.mock.results.at(-1)?.value);
+    }
   });
 
   function visibleWebglPane() {
@@ -7778,28 +7799,29 @@ describe("RendererAddon", () => {
     let capacity = 16;
 
     function evictOverflow(): void {
-      if (live.size <= capacity) return;
-      const [oldest] = live;
-      if (!oldest) throw new Error("Missing context");
-      const renderer = oldest.addon.renderer;
-      live.delete(oldest);
-      // Chromium evicts now. xterm reports the loss three seconds later if
-      // the same renderer is still attached.
-      self.setTimeout(() => {
-        if (oldest.addon.renderer === renderer) {
-          losses.push(oldest);
-          // Fail promptly on a retry loop instead of at the final counts.
-          expect(losses.length).toBeLessThan(64);
-          const allocations = oldest.webgl.mock.calls.length;
-          oldest.loss();
-          // A pane that does not retry at once falls back to canvas.
-          if (oldest.webgl.mock.calls.length === allocations) {
-            expect(oldest.addon.renderer).toBe(
-              oldest.canvas.mock.results.at(-1)?.value,
-            );
+      // Deleting the visited element keeps a Set iteration going.
+      for (const oldest of live) {
+        if (live.size <= capacity) return;
+        const renderer = oldest.addon.renderer;
+        live.delete(oldest);
+        // Chromium evicts now. xterm reports the loss three seconds later if
+        // the same renderer is still attached.
+        self.setTimeout(() => {
+          if (oldest.addon.renderer === renderer) {
+            losses.push(oldest);
+            // Fail promptly on a retry loop instead of at the final counts.
+            expect(losses.length).toBeLessThan(64);
+            const allocations = oldest.webgl.mock.calls.length;
+            oldest.loss();
+            // A pane that does not retry at once falls back to canvas.
+            if (oldest.webgl.mock.calls.length === allocations) {
+              expect(oldest.addon.renderer).toBe(
+                oldest.canvas.mock.results.at(-1)?.value,
+              );
+            }
           }
-        }
-      }, 3_000);
+        }, 3_000);
+      }
     }
 
     function addPane(shown = true): Pane {
@@ -7821,8 +7843,8 @@ describe("RendererAddon", () => {
 
     for (let i = 0; i < count; ++i) addPane();
     return {
-      addOutsideContext(): void {
-        capacity = 15;
+      addOutsideContext(slots = 1): void {
+        capacity = 16 - slots;
         evictOverflow();
       },
       addPane,
@@ -7901,6 +7923,29 @@ describe("RendererAddon", () => {
       vi.advanceTimersByTime(600_000);
       expect(pane.addon.renderer).toBe(replacement);
       expect(pool.allocations).toBe(17);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it.each([false, true])(
+    "gives a pane shown during another pane's quiet window WebGL at once after its context was dropped (reported=%s)",
+    (reported) => {
+      vi.useFakeTimers();
+      const pool = contextPool(),
+        other = pool.addPane(),
+        pane = pool.addPane();
+      show(pane, false);
+      other.loss();
+      // Chromium drops the hidden pane's context.
+      pool.live.delete(pane);
+      vi.advanceTimersByTime(reported ? 3_000 : 1_000);
+      if (reported) pane.loss();
+      show(pane, true);
+      expect(pane.webgl).toHaveBeenCalledTimes(2);
+      expect(pane.addon.renderer).toBe(pane.webgl.mock.results[1]?.value);
+      expect(pool.live.has(pane)).toBe(true);
+      vi.advanceTimersByTime(600_000);
+      expect(pool.allocations).toBe(4);
       expect(vi.getTimerCount()).toBe(0);
     },
   );
@@ -8184,6 +8229,29 @@ describe("RendererAddon", () => {
     expect(pool.losses).toHaveLength(0);
   });
 
+  it("takes the slot of a hidden pane whose context is live, not of one already dropped", () => {
+    vi.useFakeTimers();
+    const pool = contextPool(16),
+      [dropped] = pool.panes,
+      live = pool.panes.at(-1);
+    if (!dropped || !live) throw new Error("Missing panes");
+    show(dropped, false);
+    vi.advanceTimersByTime(10);
+    show(live, false);
+    // An outside context makes Chromium drop the oldest context, which xterm
+    // reports three seconds later.
+    pool.addOutsideContext();
+    vi.advanceTimersByTime(1_000);
+    pool.addPane();
+    expect(live.addon.renderer).toBe(live.canvas.mock.results[0]?.value);
+    expect(dropped.addon.renderer).toBe(dropped.webgl.mock.results[0]?.value);
+    expect(pool.live.size).toBe(15);
+    vi.advanceTimersByTime(600_000);
+    expect(pool.losses).toEqual([dropped]);
+    expect(pool.fallen).toEqual([dropped, live]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("takes a hidden pane's slot for the pane in view when the quiet window ends", () => {
     vi.useFakeTimers();
     const pool = contextPool(),
@@ -8239,6 +8307,55 @@ describe("RendererAddon", () => {
     expect(pool.live.size).toBe(16);
     expect(pool.releases).toBe(releases);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    { learned: true, msAfterRetry: 3_000 },
+    { learned: false, msAfterRetry: 5_001 },
+  ])(
+    "learns a limit only from a loss reported soon after a retry (msAfterRetry=$msAfterRetry)",
+    ({ learned, msAfterRetry }) => {
+      vi.useFakeTimers();
+      const pool = contextPool(),
+        first = pool.addPane(),
+        retrying = pool.addPane(),
+        hidden = pool.addPane();
+      first.loss();
+      vi.advanceTimersByTime(1_000);
+      retrying.loss();
+      show(hidden, false);
+      vi.advanceTimersByTime(119_000);
+      expect(retrying.addon.renderer).toBe(
+        retrying.webgl.mock.results[1]?.value,
+      );
+
+      // Two of 16 slots stay taken after this loss.
+      vi.advanceTimersByTime(msAfterRetry);
+      hidden.loss();
+      const opened = pool.addPane(false);
+      if (learned) {
+        expect(opened.webgl).not.toHaveBeenCalled();
+        expect(opened.addon.renderer).toBe(
+          opened.canvas.mock.results[0]?.value,
+        );
+      } else {
+        expect(opened.addon.renderer).toBe(opened.webgl.mock.results[0]?.value);
+        expect(pool.live.size).toBe(3);
+      }
+    },
+  );
+
+  it("learns the limit left by several outside contexts and settles", () => {
+    vi.useFakeTimers();
+    const pool = contextPool(11);
+    pool.addOutsideContext(6);
+    vi.advanceTimersByTime(600_000);
+    expect(pool.live.size).toBe(10);
+    expect(pool.fallen).toHaveLength(1);
+    expect(pool.losses).toHaveLength(4);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(600_000);
+    expect(pool.losses).toHaveLength(4);
   });
 
   it("wakes a pane in view waiting for a slot when a holder is hidden", () => {
@@ -8431,7 +8548,11 @@ describe("RendererAddon", () => {
       } else {
         expect(pane.webgl).toHaveBeenCalledTimes(2);
         expect(pane.addon.renderer).toBe(pane.canvas.mock.results[1]?.value);
-        expect(vi.getTimerCount()).toBe(0);
+        // The replacement was lost too, so the next retry waits two minutes.
+        vi.advanceTimersByTime(119_999);
+        expect(pane.webgl).toHaveBeenCalledTimes(2);
+        vi.advanceTimersByTime(1);
+        expect(pane.addon.renderer).toBe(pane.webgl.mock.results[2]?.value);
       }
     },
   );
@@ -8467,11 +8588,11 @@ describe("RendererAddon", () => {
     expect(addon.renderer).toBe(canvas.mock.results[0]?.value);
   });
 
-  it.each<"hide" | "canvas" | "dispose" | "fallback" | "close">([
+  // A fallback replaces the timer with a deferred retry: see "keeps being lost".
+  it.each<"hide" | "canvas" | "dispose" | "close">([
     "hide",
     "canvas",
     "dispose",
-    "fallback",
     "close",
   ])("cancels the replacement's stability timer on %s", (action) => {
     const { addon, loss, terminal } = setup();
@@ -8491,7 +8612,6 @@ describe("RendererAddon", () => {
       dispose: () => {
         addon.dispose();
       },
-      fallback: loss,
       hide: () => {
         addon.setVisible(false);
       },
@@ -8563,15 +8683,17 @@ describe("RendererAddon", () => {
     expect(addon.renderer).toBe(canvas.mock.results[1]?.value);
   });
 
-  it("releases the partial WebGL context when activation throws on show", () => {
+  it("removes and releases the partial WebGL canvas when activation throws on show", () => {
     const {
       addon,
       afterAttach,
       canvas,
+      element,
       getContext,
       height,
       loseContext,
       loss,
+      removeSurface,
       webgl,
     } = setup();
     vi.spyOn(console, "warn").mockImplementation(noop);
@@ -8584,12 +8706,15 @@ describe("RendererAddon", () => {
     afterAttach.mockImplementationOnce(() => {
       throw new Error("WebGL activation failed after attaching the canvas");
     });
+    // addon-webgl keeps no renderer to dispose when its constructor throws.
+    removeSurface.mockImplementationOnce(noop);
     height.mockReturnValue(80);
     addon.setVisible(true);
+    const surface = afterAttach.mock.lastCall?.[0];
+    if (!surface) throw new Error("Missing WebGL canvas");
+    expect(element.contains(surface)).toBe(false);
     expect(loseContext).toHaveBeenCalledOnce();
-    expect(getContext.mock.contexts.at(-1)).toBe(
-      afterAttach.mock.lastCall?.[0],
-    );
+    expect(getContext.mock.contexts.at(-1)).toBe(surface);
     expect(addon.renderer).toBe(canvas.mock.results[1]?.value);
 
     addon.setVisible(false);
