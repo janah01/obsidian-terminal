@@ -56,6 +56,7 @@ export interface ExternalTerminalSpawnOptions {
   readonly environment?: readonly (readonly [string, string])[] | undefined;
 }
 
+/** An addons.serialize override must depend only on state covered by the cache key. */
 interface HistorySnapshot {
   readonly state: XtermTerminalEmulator.State;
   readonly baseY: number;
@@ -65,12 +66,16 @@ interface HistorySnapshot {
   readonly writeKey: string;
 }
 
-// An unknown xterm representation always falls back to fresh serialization.
+/**
+ * An unknown xterm representation falls back to fresh serialization.
+ * Do not call serialize() synchronously from an empty chunk's write callback
+ * or from an xterm event listener during reset().
+ */
 function historyWriteKey(terminal: Terminal): string | undefined {
   const core: unknown = get(terminal, ["_core"]);
   if (terminal.buffer.active.type === "normal") {
-    // xterm runs write callbacks before onWriteParsed. An in-place overwrite
-    // can already be visible with identical cursor and buffer dimensions.
+    // A non-empty chunk still counts as pending during its write callback,
+    // so the callback sees fresh output before onWriteParsed fires.
     return get(core, ["_writeBuffer", "_pendingData"]) === 0
       ? "normal"
       : undefined;
