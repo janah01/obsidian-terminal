@@ -169,6 +169,19 @@ describe("XtermTerminalEmulator history snapshots", () => {
     expect(serialize).toHaveBeenCalledTimes(9);
   });
 
+  it("refreshes history when increasing scrollback clamps the cursor on a full row", async () => {
+    const { terminal, snapshot } = open(),
+      { normal } = terminal.buffer,
+      row = { baseY: 0, cursorY: 0, length: 3 };
+    await writePromise(terminal, "abcdefghijkl");
+    const before = snapshot();
+    expect(normal).toMatchObject({ ...row, cursorX: 12 });
+
+    terminal.options.scrollback = 5;
+    expect(normal).toMatchObject({ ...row, cursorX: 11 });
+    expect(snapshot().data).not.toBe(before.data);
+  });
+
   it("drops cleared rows when only the cursor row changes", async () => {
     const { terminal, snapshot } = open(),
       { normal } = terminal.buffer;
@@ -256,6 +269,18 @@ describe("XtermTerminalEmulator history snapshots", () => {
     },
   );
 
+  it("tracks the changed hyperlink underline after restoring the alternate-screen cursor", async () => {
+    const { terminal, snapshot } = open();
+    await writePromise(
+      terminal,
+      "shell\x1b[?1049h\x1b]8;id=a;https://example.org\x07\x1b7",
+    );
+    const linked = snapshot();
+    // Restoring the cursor restores fg and bg, but leaves the link closed.
+    await writePromise(terminal, "\x1b]8;;\x07\x1b8");
+    expect(snapshot().data).not.toBe(linked.data);
+  });
+
   it.each(["normal", "alternate"])(
     "drops the last normal row after shrinking and growing with the %s buffer active",
     async (buffer) => {
@@ -283,7 +308,7 @@ describe("XtermTerminalEmulator history snapshots", () => {
     expect(snapshot().data).toBe("");
   });
 
-  it("observes an in-place edit in a write callback before onWriteParsed fires", async () => {
+  it("observes an in-place edit in the callback of a non-empty write before onWriteParsed fires", async () => {
     const { emulator, terminal, snapshot } = open();
     await writePromise(terminal, "first\r");
     const before = snapshot(),
