@@ -222,19 +222,16 @@ describe("Smooth resize", () => {
       await session.report(80);
       const mid = session.report(90),
         last = session.report(100);
-      expect(session.emulator.terminal.cols).toBe(on ? 100 : 80);
+      expect(session.emulator.terminal.cols).toBe(80);
       expect(session.enable).toHaveBeenCalledTimes(on ? 1 : 0);
       expect(session.redraw).toHaveBeenCalledTimes(on ? 1 : 0);
       if (!on) expect(session.subscribe).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(100);
-      expect(session.resize.mock.calls).toEqual(
-        on
-          ? [[80, 24]]
-          : [
-              [80, 24],
-              [100, 24],
-            ],
-      );
+      expect(session.emulator.terminal.cols).toBe(100);
+      expect(session.resize.mock.calls).toEqual([
+        [80, 24],
+        [100, 24],
+      ]);
       await vi.advanceTimersByTimeAsync(49);
       const repeat = session.report(100);
       await vi.advanceTimersByTimeAsync(1);
@@ -267,7 +264,7 @@ describe("Smooth resize", () => {
   });
 
   it("holds the alternate-screen PTY until 150 ms after the last WebGL grid change", async () => {
-    const session = openSession(true),
+    const session = openSession(true, "unix"),
       { terminal } = session.emulator;
     session.renderer.use("webgl");
     await enterAlternate(terminal);
@@ -357,25 +354,50 @@ describe("Smooth resize", () => {
     ]);
   });
 
-  it.each(smoothBackends)(
-    "flushes a held %s width when the program leaves the alternate screen",
-    async (backend) => {
-      const session = openSession(true, backend),
+  it("flushes a held Unix width when the program leaves the alternate screen", async () => {
+    const session = openSession(true, "unix"),
+      { terminal } = session.emulator;
+    await enterAlternate(terminal);
+    await session.report(80);
+    const width = session.report(94);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(session.resize.mock.calls).toEqual([[80, 24]]);
+    await write(terminal, "\u001b[?1049l");
+    expect(terminal.buffer.active.type).toBe("normal");
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [94, 24],
+    ]);
+    await width;
+    await vi.advanceTimersByTimeAsync(150);
+    expect(session.resize).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])(
+    "keeps ConPTY in step after alternate-screen exit (xterm already resized: %s)",
+    async (gridMoved) => {
+      const session = openSession(true),
         { terminal } = session.emulator;
       await enterAlternate(terminal);
       await session.report(80);
-      const width = session.report(94);
-      await vi.advanceTimersByTimeAsync(20);
-      expect(session.resize.mock.calls).toEqual([[80, 24]]);
+      await vi.advanceTimersByTimeAsync(19);
+      const fit = session.report(100, 30);
+      // xterm can change the grid independently while the reported fit is queued.
+      if (gridMoved) terminal.resize(100, 30);
       await write(terminal, "\u001b[?1049l");
       expect(terminal.buffer.active.type).toBe("normal");
+      for (let ms = 0; ms <= 100; ++ms) {
+        expect(session.resize.mock.calls.at(-1)).toEqual([
+          terminal.cols,
+          terminal.rows,
+        ]);
+        await vi.advanceTimersByTimeAsync(1);
+      }
+      await fit;
       expect(session.resize.mock.calls).toEqual([
         [80, 24],
-        [94, 24],
+        [100, 30],
       ]);
-      await width;
-      await vi.advanceTimersByTimeAsync(150);
-      expect(session.resize).toHaveBeenCalledTimes(2);
     },
   );
 
@@ -425,7 +447,43 @@ describe("Smooth resize", () => {
     },
   );
 
-  it.each(backends)(
+  it.each([false, true])(
+    "returns to the original width on the alternate screen with ConPTY (option %s)",
+    async (on) => {
+      const session = openSession(on),
+        { terminal } = session.emulator;
+      await enterAlternate(terminal);
+      await session.report(80);
+      await write(terminal, `\u001b[H${"X".repeat(80)}`);
+      const grid = [[terminal.cols, terminal.rows]],
+        gridTimes: number[] = [],
+        writeTimes: number[] = [];
+      terminal.onResize(({ cols, rows }) => {
+        grid.push([cols, rows]);
+        gridTimes.push(self.performance.now());
+      });
+      session.resize.mockImplementation(() => {
+        writeTimes.push(self.performance.now());
+        return Promise.resolve();
+      });
+      for (const cols of [70, 60, 70, 80]) {
+        const fit = session.report(cols);
+        await vi.advanceTimersByTimeAsync(110);
+        await fit;
+      }
+      expect(session.resize.mock.calls).toEqual(grid);
+      expect(writeTimes).toEqual(gridTimes);
+      expect(grid).toEqual([
+        [80, 24],
+        [70, 24],
+        [60, 24],
+        [70, 24],
+        [80, 24],
+      ]);
+    },
+  );
+
+  it.each<Backend>(["unix", "conhost"])(
     "returns to the original width on the alternate screen with %s",
     async (backend) => {
       const session = openSession(true, backend);
@@ -452,16 +510,13 @@ describe("Smooth resize", () => {
       await vi.advanceTimersByTimeAsync(149);
       expect(session.resize.mock.calls).toEqual([[80, 24]]);
       await vi.advanceTimersByTimeAsync(1);
-      expect(session.resize.mock.calls[1]).toEqual([
-        80,
-        backend === "unix" ? 23 : 24,
-      ]);
+      expect(session.resize.mock.calls[1]).toEqual([80, 23]);
       await vi.advanceTimersByTimeAsync(59);
       expect(session.resize).toHaveBeenCalledTimes(2);
       await vi.advanceTimersByTimeAsync(1);
       await Promise.all([away, back]);
       expect(session.resize.mock.calls.at(-1)).toEqual([80, 24]);
-      expect(session.resize).toHaveBeenCalledTimes(backend === "unix" ? 3 : 2);
+      expect(session.resize).toHaveBeenCalledTimes(3);
     },
   );
 
@@ -721,7 +776,7 @@ describe("Smooth resize", () => {
   });
 
   it("keeps the canvas grid at 100 ms and discards a trailing canvas size after switching to DOM", async () => {
-    const session = openSession(true);
+    const session = openSession(true, "unix");
     session.renderer.use("canvas");
     await enterAlternate(session.emulator.terminal);
     await session.report(80);
@@ -749,7 +804,7 @@ describe("Smooth resize", () => {
   });
 
   it("uses the ordinary grid and PTY rhythm if the WebGL internals are missing", async () => {
-    const session = openSession(true, "conpty", { webglHook: false });
+    const session = openSession(true, "unix", { webglHook: false });
     session.renderer.use("webgl");
     // Alternate-screen WebGL would otherwise fit the grid immediately.
     await enterAlternate(session.emulator.terminal);
@@ -884,6 +939,35 @@ describe("Smooth resize", () => {
     expect(session.resize).not.toHaveBeenCalled();
   });
 
+  it("keeps smooth resize stopped after the first renderer notification fails", async () => {
+    const session = openSession(true, "unix"),
+      { terminal } = session.emulator,
+      error = new Error("listener failed"),
+      debug = vi.spyOn(console, "debug").mockImplementation(vi.fn());
+    const dispose = vi.fn();
+    session.subscribe.mockReturnValueOnce({ dispose });
+    Object.defineProperty(terminal, "onWriteParsed", {
+      value: vi.fn(terminal.onWriteParsed).mockImplementationOnce(() => {
+        throw error;
+      }),
+    });
+    await session.emulator.pseudoterminal;
+    expect(debug).toHaveBeenCalledWith(error);
+    session.disable();
+    expect(dispose).toHaveBeenCalledOnce();
+    session.renderer.use("dom");
+    // A notification already captured by the renderer must also be inert.
+    session.redraw.mock.calls[0]?.[0]("dom");
+    await enterAlternate(terminal);
+    const lead = session.report(80),
+      trailing = session.report(95);
+    expect(terminal.cols).toBe(80);
+    await vi.advanceTimersByTimeAsync(100);
+    await Promise.all([lead, trailing]);
+    expect(terminal.cols).toBe(95);
+    expect(session.subscribe).toHaveBeenCalledOnce();
+  });
+
   it("rejects every queued report when xterm cannot apply the canvas grid", async () => {
     const session = openSession(true, "unix"),
       error = new Error("grid resize failed");
@@ -945,6 +1029,61 @@ describe("Smooth resize", () => {
     },
   );
 
+  it.each([true, false])(
+    "matches ordinary resize acknowledgements with the option off (older write rejects first: %s)",
+    async (rejectFirst) => {
+      const session = openSession(false),
+        older = Promise.withResolvers<undefined>(),
+        newer = Promise.withResolvers<undefined>(),
+        error = new Error("older resize failed"),
+        writes = [
+          [90, 24],
+          [100, 24],
+        ];
+      await session.emulator.pseudoterminal;
+      session.resize
+        .mockReturnValueOnce(older.promise)
+        .mockReturnValueOnce(newer.promise);
+      const first = session.report(90, 24, false);
+      await vi.advanceTimersByTimeAsync(150);
+      const second = session.report(100, 24, false);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(session.resize.mock.calls).toEqual(writes);
+      if (rejectFirst) {
+        older.reject(error);
+        newer.resolve(undefined);
+      } else {
+        newer.resolve(undefined);
+        older.reject(error);
+      }
+      await Promise.all([first, second]);
+      await session.report(100, 24, false);
+      expect(session.resize.mock.calls).toEqual(
+        rejectFirst ? writes : [...writes, [100, 24]],
+      );
+    },
+  );
+
+  it("forgets the PTY size when the grid resize fails, with the option off", async () => {
+    const session = openSession(false),
+      error = new Error("grid resize failed");
+    await session.emulator.pseudoterminal;
+    await session.report(90, 24, false);
+    await vi.advanceTimersByTimeAsync(150);
+    vi.spyOn(session.emulator.terminal, "resize").mockImplementationOnce(() => {
+      throw error;
+    });
+    await session.report(100, 24, false).catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(150);
+    await session.report(90, 24, false);
+    await vi.advanceTimersByTimeAsync(150);
+    // 3.30.1 sends the size again after any failure.
+    expect(session.resize.mock.calls).toEqual([
+      [90, 24],
+      [90, 24],
+    ]);
+  });
+
   it("a late PTY failure cannot invalidate a newer acknowledgment of the same size", async () => {
     const session = openSession(true),
       pending = Promise.withResolvers<undefined>(),
@@ -968,7 +1107,7 @@ describe("Smooth resize", () => {
   });
 
   it.each(smoothBackends)(
-    "reports a failed held %s write to required callers and retries the current size",
+    "reports a failed %s write to required callers and retries the current size",
     async (backend) => {
       const session = openSession(true, backend),
         error = new Error("resize failed");

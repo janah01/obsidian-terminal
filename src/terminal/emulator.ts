@@ -130,6 +130,7 @@ class PTYSize {
     pty: Pseudoterminal,
     cols: number,
     rows: number,
+    isCurrentOrdinaryResize?: () => boolean,
   ): Promise<void> {
     const size = { cols, rows };
     this.last = size;
@@ -138,7 +139,14 @@ class PTYSize {
       await pty.resize?.(cols, rows);
       if (this.last === size) this.confirmed = true;
     } catch (error) {
-      if (this.last === size) this.last = undefined;
+      if (this.last === size) {
+        this.last = undefined;
+        this.confirmed = false;
+      } else if (isCurrentOrdinaryResize?.()) {
+        // On the ordinary path, a failure invalidates an earlier acknowledgement.
+        // A newer write that is still pending can confirm its size afterwards.
+        this.confirmed = false;
+      }
       throw error;
     }
   }
@@ -168,32 +176,42 @@ class SmoothResize {
     private readonly ptySize: PTYSize,
     public mode: RendererAddon.RendererOption,
   ) {
-    this.#listeners = [
-      terminal.onResize(({ cols, rows }) => {
-        this.#changedAt = self.performance.now();
-        const last = ptySize.last;
-        if (last && (cols !== last.cols || rows !== last.rows))
-          this.#sizeLeftByGrid = last;
-      }),
-      terminal.buffer.onBufferChange(({ type }) => {
-        const heldWidth =
-          this.#leftPTYSize && terminal.rows === ptySize.last?.rows;
-        if (
-          type !== "normal" ||
-          !this.#reports.length ||
-          (!heldWidth && this.#restoreTimer === undefined)
-        )
-          return;
-        // The returning shell needs the held width on its first output.
-        self.clearTimeout(this.#restoreTimer);
-        this.#restoreTimer = undefined;
-        if (this.#pendingGrid) this.#applyGrid(true);
-        else this.#schedulePTY(true);
-      }),
-      terminal.onWriteParsed(() => {
-        this.#parsedAt = self.performance.now();
-      }),
-    ];
+    const listeners: IDisposable[] = [];
+    this.#listeners = listeners;
+    try {
+      listeners.push(
+        terminal.onResize(({ cols, rows }) => {
+          this.#changedAt = self.performance.now();
+          const last = ptySize.last;
+          if (last && (cols !== last.cols || rows !== last.rows))
+            this.#sizeLeftByGrid = last;
+        }),
+      );
+      listeners.push(
+        terminal.buffer.onBufferChange(({ type }) => {
+          if (type !== "normal" || !this.#reports.length) return;
+          const heldWidth =
+              this.#leftPTYSize && terminal.rows === ptySize.last?.rows,
+            behindGrid =
+              this.#inStep && !ptySize.matches(terminal.cols, terminal.rows);
+          if (!heldWidth && !behindGrid && this.#restoreTimer === undefined)
+            return;
+          // The returning shell needs the current grid for its first output.
+          self.clearTimeout(this.#restoreTimer);
+          this.#restoreTimer = undefined;
+          if (this.#pendingGrid) this.#applyGrid(true);
+          else this.#schedulePTY(true);
+        }),
+      );
+      listeners.push(
+        terminal.onWriteParsed(() => {
+          this.#parsedAt = self.performance.now();
+        }),
+      );
+    } catch (error) {
+      for (const listener of listeners) listener.dispose();
+      throw error;
+    }
   }
 
   get #leftPTYSize(): boolean {
@@ -204,12 +222,9 @@ class SmoothResize {
   }
 
   get #inStep(): boolean {
-    // ConPTY lays out normal-screen output at its last reported width.
-    // Once that output scrolls away, a viewport repaint cannot repair it.
-    return (
-      this.pty.resizeRepaints === true &&
-      this.terminal.buffer.active.type === "normal"
-    );
+    // ConPTY lays out output at the PTY's size on both screens.
+    // Send each grid change to the host before the grid can advance again.
+    return this.pty.resizeRepaints === true;
   }
 
   public resize(size: GridSize, required: boolean): Promise<void> {
@@ -279,7 +294,10 @@ class SmoothResize {
       return;
     }
     const holdWidth =
-        alternate && rows === last?.rows && (!same || this.#leftPTYSize),
+        !this.#inStep &&
+        alternate &&
+        rows === last?.rows &&
+        (!same || this.#leftPTYSize),
       due = holdWidth
         ? this.#changedAt + TERMINAL_PTY_SETTLE_WAIT * SI_PREFIX_SCALE
         : this.#writtenAt + TERMINAL_PTY_RESIZE_WAIT * SI_PREFIX_SCALE,
@@ -366,7 +384,8 @@ class SmoothResize {
         this.#nudge(cols, rows);
         restoring = true;
       } else if (this.pty.resizeRepaints) {
-        // A late acknowledgement of the old write cannot repay this repaint.
+        // A grid change outside this resizer can leave ConPTY behind.
+        // Have the ordinary resizer send the handoff size even after a late ack.
         this.ptySize.last = undefined;
         this.ptySize.confirmed = false;
       }
@@ -418,6 +437,8 @@ export class XtermTerminalEmulator<A> {
       ) => {
         resolve(
           (async (): Promise<void> => {
+            // A failed write clears its own acknowledgement in PTYSize.
+            let writing = false;
             try {
               // The xterm resize lands before the backend resize.
               await xtermReady;
@@ -430,10 +451,18 @@ export class XtermTerminalEmulator<A> {
                   !this.#ptySize.confirmed ||
                   !this.#ptySize.matches(columns, rows))
               ) {
-                await this.#ptySize.write(pty, columns, rows);
+                writing = true;
+                await this.#ptySize.write(
+                  pty,
+                  columns,
+                  rows,
+                  () => epoch === this.#resizeEpoch,
+                );
               }
             } catch (error) {
-              if (epoch === this.#resizeEpoch) this.#ptySize.confirmed = false;
+              // As in 3.30.1, a failure before the write also forgets the size.
+              if (!writing && epoch === this.#resizeEpoch)
+                this.#ptySize.confirmed = false;
               if (mustResizePseudoterminal) {
                 throw error;
               }
@@ -633,6 +662,7 @@ export class XtermTerminalEmulator<A> {
         if (!pty.resizeRepaints && !pty.resizeSignalsChange) return;
         try {
           unwatch = renderer.watchResize((mode) => {
+            if (this.#stopSmoothResize !== stop) return;
             if (mode === undefined) leave();
             else if (this.#smoothResize) this.#smoothResize.mode = mode;
             else

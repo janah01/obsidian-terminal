@@ -2,4 +2,4 @@
 "obsidian-terminal": minor
 ---
 
-Adds an experimental Smooth resize option: terminal text follows the pane while you drag it, and full-screen programs such as editors get the new width once the pane stops moving. It is off by default. (by [@janah01](https://github.com/janah01))
+Adds an experimental Smooth resize option, off by default. The terminal text follows the pane while you drag it, except on Windows and with the canvas renderer, where it still moves every 100 ms. (by [@janah01](https://github.com/janah01))

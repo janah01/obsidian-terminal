@@ -313,7 +313,7 @@ describe("RendererAddon resize paints", () => {
       expect(cancel).toHaveBeenCalledExactlyOnceWith(
         request.mock.results[0]?.value,
       );
-      expect(cancel).toHaveBeenCalledAfter(paint);
+      expect(cancel).toHaveBeenCalledBefore(paint);
       device._setCanvasDevicePixelDimensions(321, 201);
       expect(paint).toHaveBeenCalledOnce();
       vi.advanceTimersByTime(16);
@@ -347,7 +347,7 @@ describe("RendererAddon resize paints", () => {
         const id: unknown = pendingFrame.mock.results[0]?.value;
         expect(id).toBeTypeOf("number");
         expect(cancel).toHaveBeenCalledExactlyOnceWith(id);
-        expect(cancel).toHaveBeenCalledAfter(paint);
+        expect(cancel).toHaveBeenCalledBefore(paint);
         vi.advanceTimersByTime(16);
         expect(paint).toHaveBeenCalledOnce();
       } finally {
@@ -450,32 +450,58 @@ describe("RendererAddon resize paints", () => {
     return privateObject(privateObject(terminal, "_core"), "_renderService");
   }
 
+  function failNextRender(terminal: Terminal, failure: Error): void {
+    const debouncer = privateObject(
+      renderService(terminal),
+      "_renderDebouncer",
+    );
+    const render = Object.getOwnPropertyDescriptor(
+      debouncer,
+      "_renderCallback",
+    );
+    if (!render) throw new Error("Missing xterm render callback");
+    Object.defineProperty(debouncer, "_renderCallback", {
+      value: () => {
+        Object.defineProperty(debouncer, "_renderCallback", render);
+        throw failure;
+      },
+    });
+  }
+
   it("requests a public full-viewport refresh when xterm's queued paint throws", () => {
     const { terminal, renderer } = fixture(),
-      debouncer = privateObject(renderService(terminal), "_renderDebouncer"),
       stop = renderer.watchResize(vi.fn()),
       refresh = vi.spyOn(terminal, "refresh"),
       paint = vi.fn(),
-      failure = new Error("paint interrupted"),
-      fail = vi.fn(() => {
-        throw failure;
-      });
+      failure = new Error("paint interrupted");
+    failNextRender(terminal, failure);
     terminal.onRender(paint);
     try {
-      Object.defineProperty(debouncer, "_innerRefresh", {
-        configurable: true,
-        value: fail,
-      });
       terminal.resize(92, 26);
-      expect(fail).toHaveBeenCalledOnce();
       expect(refresh).toHaveBeenCalledExactlyOnceWith(0, 25);
-      Reflect.deleteProperty(debouncer, "_innerRefresh");
       vi.advanceTimersByTime(16);
       expect(paint).toHaveBeenCalledOnce();
     } finally {
       stop();
       terminal.dispose();
     }
+  });
+
+  it("leaves no queued resize paint after a render failure and terminal disposal", () => {
+    const { terminal, renderer } = fixture(),
+      debouncer = privateObject(renderService(terminal), "_renderDebouncer"),
+      afterDispose = vi.fn(),
+      stop = renderer.watchResize(vi.fn()),
+      failure = new Error("render failed"),
+      debug = vi.spyOn(console, "debug").mockImplementation(vi.fn());
+    failNextRender(terminal, failure);
+    terminal.resize(92, 26);
+    stop();
+    terminal.dispose();
+    expect(debug).toHaveBeenCalledWith(failure);
+    Object.defineProperty(debouncer, "_innerRefresh", { value: afterDispose });
+    vi.advanceTimersByTime(100);
+    expect(afterDispose).not.toHaveBeenCalled();
   });
 
   it("skips a canvas paint when xterm did not queue a frame", () => {
@@ -588,6 +614,27 @@ describe("RendererAddon resize paints", () => {
     renderer.watchResize(changed)();
     expect(changed).not.toHaveBeenCalled();
     terminal.dispose();
+  });
+
+  it("removes all resize hooks when the first renderer notification throws", () => {
+    const { terminal, renderer, device, setSize } = fixture(),
+      debouncer = privateObject(renderService(terminal), "_renderDebouncer"),
+      failure = new Error("listener failed"),
+      changed = vi.fn().mockImplementationOnce(() => {
+        throw failure;
+      });
+    renderer.use("webgl");
+    try {
+      expect(() => renderer.watchResize(changed)).toThrow(failure);
+      expect(Object.hasOwn(terminal, "resize")).toBe(false);
+      expect(Object.hasOwn(debouncer, "refresh")).toBe(false);
+      expect(Object.hasOwn(debouncer, "addRefreshCallback")).toBe(false);
+      expect(device._setCanvasDevicePixelDimensions).toBe(setSize);
+      renderer.use("dom");
+      expect(changed).toHaveBeenCalledOnce();
+    } finally {
+      terminal.dispose();
+    }
   });
 
   it("removes both render-debouncer hooks when resize watching stops", () => {

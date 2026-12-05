@@ -364,7 +364,7 @@ export interface Pseudoterminal {
   readonly resize?: (columns: number, rows: number) => AsyncOrSync<void>;
   /** True when resize resolves once the size is sent to a host that applies it exactly. */
   readonly resizeIsAcknowledged?: boolean;
-  /** The host repaints the viewport even when sent its current size. */
+  /** The host lays out output at the PTY's size, so the grid must stay in step. */
   readonly resizeRepaints?: boolean;
   /** Unix PTYs signal the program only when the window size changes. */
   readonly resizeSignalsChange?: boolean;

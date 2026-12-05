@@ -1840,9 +1840,9 @@ function queuedResizePaint(terminal: Terminal) {
         privateMember(service, "_isPaused") === true
       )
         return;
+      win.cancelAnimationFrame(pending);
       try {
         debouncer._innerRefresh();
-        win.cancelAnimationFrame(pending);
       } catch (error) {
         activeSelf(terminal.element).console.debug(error);
         terminal.refresh(0, terminal.rows - 1);
@@ -1947,8 +1947,15 @@ export class RendererAddon implements ITerminalAddon {
       queue.stop();
       return noop;
     }
+    try {
+      attach();
+    } catch (error) {
+      unhookGrid();
+      unhook?.();
+      queue.stop();
+      throw error;
+    }
     this.#rendererChanged = attach;
-    attach();
     return () => {
       this.#rendererChanged = undefined;
       unhookGrid();
