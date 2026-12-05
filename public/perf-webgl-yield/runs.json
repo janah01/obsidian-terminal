@@ -1,5 +1,5 @@
 {
- "about": "Every run of the measurements in the pull request. build 'base' is the WebGL context-loss fix the pull request is stacked on (main.js sha256 acd3cb85...), 'branch' is this pull request (main.js sha256 88a4b319...). load1 is the 1-minute load average of the Mac at the start of the run. Pass 3 of the first three cases ran while a CPU load test (45 busy processes) also ran on the Mac; pass 4 was added on a quiet Mac.",
+ "about": "Every run of the measurements of the second commit in the pull request. Build 'base' is the first commit (main.js sha256 acd3cb85...), 'branch' is the first two commits, built from 9e0ac19b (main.js sha256 88a4b319...). The third commit, review fixes, was not measured. load1 is the 1-minute load average of the Mac at the start of the run. Pass 3 of the first three cases ran while a CPU load test (45 busy processes) also ran on the Mac; pass 4 was added after the load test had ended.",
  "runs": [
   {
    "build": "base",
