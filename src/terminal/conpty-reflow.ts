@@ -9,9 +9,8 @@
  * a wider terminal, pulls scrollback rows back into view, so its cursor stays
  * on its row. After a pane is narrowed and widened again, the two cursors are
  * rows apart, and ConPTY writes the next output on its own row: over lines the
- * terminal shows. ConPTY asks the terminal for the cursor only when a program
- * calls `GetConsoleScreenBufferInfo`, which `cmd.exe` does not do before it
- * echoes the next command.
+ * terminal shows. With `cmd.exe` on Windows 11 24H2, the echo of the next
+ * command lands on ConPTY's row.
  *
  * Windows Terminal places its viewport after a reflow so that it stays in step
  * with ConPTY. {@link ConPtyReflow} does the same for xterm.js: it replays
@@ -19,13 +18,14 @@
  * moves xterm.js's viewport over the rows xterm.js reflowed, so that its
  * cursor lands on ConPTY's row. Rows go back into the scrollback, or come back
  * from it, and blank rows are added or dropped below the cursor; no text
- * changes.
+ * changes. xterm.js moves its cursor as if every row it rewrapped were above
+ * it, so the cursor is first put back on its text.
  *
  * The console host built into Windows also repaints its screen after a resize,
  * over the rows xterm.js shows. Where ConPTY's top line is only the rest of a
  * line whose start dropped off its top, those rows first go into the
- * scrollback, with blank rows in their place: the whole line stays above the
- * repaint, and the rest ConPTY paints shows once more below it.
+ * scrollback, with ConPTY's line in their place: the whole line stays above
+ * the repaint, and the rest ConPTY kept shows once more below it.
  *
  * Moving the viewport needs xterm.js internals: `_core._bufferService` and its
  * normal buffer. Each is checked before use, and the plain resize runs when
@@ -561,29 +561,145 @@ function topLineMismatch(conPty: ConPtyScreen, shown: ConPtyScreen): number {
   return 0;
 }
 
+interface XtermLine {
+  isWrapped: boolean;
+  readonly clone: () => unknown;
+  readonly copyCellsFrom: (
+    source: XtermLine,
+    sourceColumn: number,
+    column: number,
+    length: number,
+    applyInReverse: boolean,
+  ) => void;
+}
+
+function isXtermLine(value: unknown): value is XtermLine {
+  return (
+    typeof property(value, "isWrapped") === "boolean" &&
+    typeof property(value, "clone") === "function" &&
+    typeof property(value, "copyCellsFrom") === "function"
+  );
+}
+
+/** A cell of the terminal: a copy of its row, and its column there. */
+interface SourceCell {
+  readonly line: XtermLine;
+  readonly column: number;
+}
+
+/**
+ * The cells of ConPTY's first line, row by row: the end of the line that
+ * the terminal shows on its top `count` rows. `undefined` when the glyphs
+ * differ from ConPTY's or include wide ones.
+ */
+function firstLineCells(
+  buffer: IBuffer,
+  lines: XtermLines,
+  conPty: ConPtyScreen,
+  count: number,
+): (readonly SourceCell[])[] | undefined {
+  const end = buffer.baseY + count - 1;
+  if (buffer.getLine(end + 1)?.isWrapped !== false) {
+    return void 0;
+  }
+  let start = end;
+  while (start > 0 && buffer.getLine(start)?.isWrapped === true) {
+    --start;
+  }
+  const cells: {
+    readonly blank: boolean;
+    readonly x: number;
+    readonly y: number;
+  }[] = [];
+  let cell: IBufferCell | undefined;
+  for (let y = start; y <= end; ++y) {
+    const line = buffer.getLine(y);
+    for (let x = 0; line && x < conPty.columns; ++x) {
+      cell = line.getCell(x, cell);
+      if (cell?.getWidth() !== 1) {
+        return void 0;
+      }
+      const chars = cell.getChars();
+      cells.push({ blank: chars === "" || chars === " ", x, y });
+    }
+  }
+  while (cells.at(-1)?.blank === true) {
+    cells.pop();
+  }
+  const conPtyRows = conPty.rows.slice(0, count);
+  let index =
+    cells.length -
+    conPtyRows.reduce((sum, { glyphs }) => sum + glyphs.length, 0);
+  if (index < 0) {
+    return void 0;
+  }
+  const copies = new Map<number, XtermLine>(),
+    ret: SourceCell[][] = [];
+  for (const { glyphs } of conPtyRows) {
+    const rowCells: SourceCell[] = [];
+    for (const glyph of glyphs) {
+      const source = cells[index++];
+      if (glyph.width !== 1 || glyph.blank !== source?.blank) {
+        return void 0;
+      }
+      let line = copies.get(source.y);
+      if (!line) {
+        // A copy: a full scrollback reuses the row it drops for a new one.
+        const original = lines.get(source.y),
+          copy = isXtermLine(original) ? original.clone() : void 0;
+        if (!isXtermLine(copy)) {
+          return void 0;
+        }
+        copies.set(source.y, (line = copy));
+      }
+      rowCells.push({ column: source.x, line });
+    }
+    ret.push(rowCells);
+  }
+  return ret;
+}
+
 /**
  * Move the top `count` visible rows of the normal buffer into the scrollback
- * and put blank rows in their place: the rows below, the cursor and the saved
- * cursor stay where they are.
+ * and put ConPTY's first line, `cells`, in their place, or blank rows when
+ * unknown. The rows below, the cursor and the saved cursor stay on their text.
  */
 function guardTopRows(
   service: XtermBufferService,
   buffer: XtermBuffer,
   rows: number,
   count: number,
+  cells: readonly (readonly SourceCell[])[] | undefined,
 ): void {
-  const eraseAttr = buffer.getNullCell();
+  const eraseAttr = buffer.getNullCell(),
+    { length } = buffer.lines,
+    { savedY, ybase } = buffer;
   for (let moved = 0; moved < count; ++moved) {
     service.scroll(eraseAttr);
   }
+  // A full scrollback dropped a line for each row: every line moved up.
+  const trimmed = length + count - buffer.lines.length;
   // The rows scrolled in at the bottom are blank: move them to the top.
   const bottom = buffer.ybase + rows,
-    blank: unknown[] = [];
+    top: unknown[] = [];
   for (let y = bottom - count; y < bottom; ++y) {
-    blank.push(buffer.lines.get(y));
+    top.push(buffer.lines.get(y));
   }
   buffer.lines.splice(bottom - count, count);
-  buffer.lines.splice(buffer.ybase, 0, ...blank);
+  buffer.lines.splice(buffer.ybase, 0, ...top);
+  buffer.savedY = Math.max(
+    savedY - trimmed + (savedY >= ybase + count ? count : 0),
+    0,
+  );
+  cells?.forEach((rowCells, row) => {
+    const line = top[row];
+    if (isXtermLine(line)) {
+      line.isWrapped = row > 0;
+      rowCells.forEach(({ column, line: source }, index) => {
+        line.copyCellsFrom(source, column, index, 1, false);
+      });
+    }
+  });
 }
 
 /** Two rows with the same layout: glyph widths, blanks and wraps. */
@@ -650,8 +766,8 @@ export class ConPtyReflow {
    * built into Windows does: it writes its own top line over the rows
    * xterm.js shows there. When that line is only the rest of a line whose
    * start dropped off ConPTY's top, the resize first moves those rows into
-   * the scrollback and puts blank rows in their place, so the whole line stays
-   * above the repaint.
+   * the scrollback and puts ConPTY's line in their place, so the whole line
+   * stays above the repaint.
    */
   public repaints = false;
 
@@ -739,7 +855,13 @@ export class ConPtyReflow {
           readConPtyScreen(buffer.normal, columns, rows),
         );
         if (guarded > 0) {
-          guardTopRows(service, normal, rows, guarded);
+          guardTopRows(
+            service,
+            normal,
+            rows,
+            guarded,
+            firstLineCells(buffer.normal, normal.lines, after, guarded),
+          );
         }
       }
     }
