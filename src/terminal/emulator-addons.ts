@@ -1762,54 +1762,51 @@ export class FollowThemeAddon implements ITerminalAddon {
   }
 }
 
+interface WebglLoss {
+  readonly pane: symbol;
+  readonly at: number;
+  /** Latest loss in a pane distinct from this one. */
+  readonly otherPaneAt: number;
+}
+
 export class RendererAddon implements ITerminalAddon {
+  // Give a full round of 16 context evictions at xterm's 3 s restore timeout
+  // time to settle before any visible pane earns another immediate retry.
+  static readonly #WEBGL_STABILITY_MS = 120_000;
+  static readonly #WEBGL_CONTEXT_LIMIT = 16;
+  // A retry can evict another pane's context. Share only the accounting,
+  // so a loss in any window is visible without retaining the terminal DOM.
+  static readonly #liveWebglPanes = new Set<symbol>();
+  static #lastLoss: WebglLoss | null = null;
+
   public renderer: CanvasAddon | WebglAddon | null = null;
+  readonly #pane = Symbol("WebGL pane");
   #terminal: Terminal | null = null;
+  // A shown pane gets one immediate retry per burst of context losses.
+  #visibility: "hidden" | "shown" | "retried" = "hidden";
+  #stabilityTimer: number | null = null;
+  // A deferred retry is consumed by the next WebGL attempt or renderer choice.
+  #retryWebglOnShow = false;
+  #webglCanvases: readonly HTMLCanvasElement[] = [];
 
   public constructor(
+    protected readonly container: HTMLElement,
     protected readonly canvasSupplier: () => CanvasAddon,
     protected readonly webglSupplier: () => WebglAddon,
   ) {}
 
   public use(renderer: RendererAddon.RendererOption): void {
-    const term = this.#terminal;
-    if (!term) {
-      return;
-    }
-    const { element } = term;
-    this.renderer?.dispose();
-    switch (renderer) {
-      case "dom":
-        this.renderer = null;
-        break;
-      case "canvas":
-        try {
-          const renderer0 = this.canvasSupplier();
-          term.loadAddon((this.renderer = renderer0));
-          break;
-        } catch (error) {
-          activeSelf(element).console.warn(error);
-          this.use("dom");
-        }
-        break;
-      case "webgl": {
-        try {
-          const renderer0 = this.webglSupplier(),
-            contextLoss = renderer0.onContextLoss(() => {
-              try {
-                this.use("webgl");
-              } finally {
-                contextLoss.dispose();
-              }
-            });
-          term.loadAddon((this.renderer = renderer0));
-        } catch (error) {
-          activeSelf(element).console.warn(error);
-          this.use("canvas");
-        }
-        break;
-      }
-      // No default
+    this.#retryWebglOnShow = false;
+    this.#load(renderer);
+  }
+
+  public setVisible(visible: boolean): void {
+    if (!visible) {
+      this.#clearStabilityTimer();
+      this.#visibility = "hidden";
+    } else if (this.#visibility === "hidden") {
+      this.#visibility = "shown";
+      if (this.#retryWebglOnShow) this.#load("webgl");
     }
   }
 
@@ -1818,8 +1815,126 @@ export class RendererAddon implements ITerminalAddon {
   }
 
   public dispose(): void {
-    this.renderer?.dispose();
     this.#terminal = null;
+    this.#visibility = "hidden";
+    this.#retryWebglOnShow = false;
+    this.#disposeRenderer();
+  }
+
+  #load(renderer: RendererAddon.RendererOption): void {
+    const term = this.#terminal;
+    if (!term) {
+      return;
+    }
+    const { element } = term;
+    this.#disposeRenderer();
+    switch (renderer) {
+      case "dom":
+        break;
+      case "canvas":
+        try {
+          const renderer0 = this.canvasSupplier();
+          term.loadAddon((this.renderer = renderer0));
+          break;
+        } catch (error) {
+          activeSelf(element).console.warn(error);
+          this.#load("dom");
+        }
+        break;
+      case "webgl": {
+        this.#retryWebglOnShow = false;
+        try {
+          const renderer0 = this.webglSupplier(),
+            previous = new Set(element?.querySelectorAll("canvas"));
+          try {
+            term.loadAddon((this.renderer = renderer0));
+          } finally {
+            // addon-webgl 0.19 exposes its 2D atlas. Keep its rendering
+            // canvases while attached, since xterm can dispose them first.
+            this.#webglCanvases = Array.from(
+              element?.querySelectorAll("canvas") ?? [],
+            ).filter((canvas) => !previous.has(canvas));
+          }
+          RendererAddon.#liveWebglPanes.add(this.#pane);
+          const contextLoss = renderer0.onContextLoss(() => {
+            contextLoss.dispose();
+            if (this.renderer === renderer0) this.#onContextLoss();
+          });
+          if (this.#visibility === "retried") {
+            // A stable replacement earns another retry for a later loss.
+            this.#stabilityTimer = self.setTimeout(() => {
+              this.#stabilityTimer = null;
+              this.#visibility = "shown";
+            }, RendererAddon.#WEBGL_STABILITY_MS);
+          }
+        } catch (error) {
+          activeSelf(element).console.warn(error);
+          this.#load("canvas");
+        }
+        break;
+      }
+      // No default
+    }
+  }
+
+  #onContextLoss(): void {
+    RendererAddon.#liveWebglPanes.delete(this.#pane);
+    const at = performance.now(),
+      previous = RendererAddon.#lastLoss,
+      otherPaneAt =
+        previous?.pane === this.#pane
+          ? previous.otherPaneAt
+          : (previous?.at ?? Number.NEGATIVE_INFINITY);
+    RendererAddon.#lastLoss = { at, otherPaneAt, pane: this.#pane };
+    // A tab can switch before its resize notification arrives.
+    this.setVisible(
+      this.container.clientWidth > 0 && this.container.clientHeight > 0,
+    );
+    if (
+      this.#visibility === "shown" &&
+      at - otherPaneAt >= RendererAddon.#WEBGL_STABILITY_MS &&
+      RendererAddon.#liveWebglPanes.size < RendererAddon.#WEBGL_CONTEXT_LIMIT
+    ) {
+      this.#visibility = "retried";
+      this.#load("webgl");
+    } else {
+      this.#retryWebglOnShow = true;
+      this.#load("canvas");
+    }
+  }
+
+  #clearStabilityTimer(): void {
+    if (this.#stabilityTimer !== null) {
+      self.clearTimeout(this.#stabilityTimer);
+      this.#stabilityTimer = null;
+    }
+  }
+
+  #disposeRenderer(): void {
+    this.#clearStabilityTimer();
+    const { renderer } = this,
+      canvases = this.#webglCanvases;
+    this.renderer = null;
+    RendererAddon.#liveWebglPanes.delete(this.#pane);
+    this.#webglCanvases = [];
+    try {
+      renderer?.dispose();
+    } catch (error) {
+      activeSelf(this.container).console.warn(error);
+      // Disposal can fail before xterm detaches its rendering surfaces.
+      for (const canvas of canvases) canvas.remove();
+    } finally {
+      for (const canvas of canvases) {
+        try {
+          canvas
+            .getContext("webgl2")
+            ?.getExtension("WEBGL_lose_context")
+            ?.loseContext();
+        } catch (error) {
+          activeSelf(canvas).console.warn(error);
+        }
+      }
+    }
   }
 }
 export namespace RendererAddon {

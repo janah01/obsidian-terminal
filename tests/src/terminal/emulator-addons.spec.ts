@@ -15,6 +15,7 @@
  *   the file in the leaf the view picks
  * - SynchronizedOutputScrollAddon: scroll position preservation across DEC 2026
  *   synchronized output blocks via queueMicrotask (xterm.js issue #5801 workaround)
+ * - RendererAddon: WebGL context loss, visibility, and release on disposal
  * - DragAndDropAddon: vault drags (read from Obsidian's drag manager), files
  *   from the system and lists of file URIs (VS Code's own list first) pasted
  *   as absolute paths, one paste per drop (one per path on Windows) and drop
@@ -25,6 +26,8 @@
  *   (OSC 133 `A`, process exit, `ESC c`) and coalesced change notifications,
  *   on a parser made for the tests and on a terminal of xterm.js itself
  */
+import type { CanvasAddon } from "@xterm/addon-canvas";
+import type { WebglAddon } from "@xterm/addon-webgl";
 import {
   type ILink,
   type ILinkProvider,
@@ -38,6 +41,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import type { App, TFile, Vault, Workspace, WorkspaceLeaf } from "obsidian";
@@ -56,6 +60,7 @@ import {
   acquireLookup,
   FollowThemeAddon,
   ProgramStatusAddon,
+  type RendererAddon,
   SynchronizedOutputScrollAddon,
   VaultFileLinksAddon,
 } from "../../../src/terminal/emulator-addons.js";
@@ -7604,6 +7609,553 @@ describe("FollowThemeAddon", () => {
 
     // Not skipped: the layer it cannot read may be opaque.
     expect(bed.terminal.options.theme?.background).toBe(PRIMARY);
+  });
+});
+
+describe("RendererAddon", () => {
+  let Addon: typeof RendererAddon;
+  beforeEach(async () => {
+    vi.resetModules();
+    // Load a fresh class because its loss history outlives every pane in a test.
+    const addons = await import("../../../src/terminal/emulator-addons.js");
+    Addon = addons.RendererAddon;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function canvasRenderer() {
+    return {
+      activate: vi.fn<CanvasAddon["activate"]>(),
+      clearTextureAtlas: vi.fn(),
+      dispose: vi.fn(),
+      onAddTextureAtlasCanvas: vi.fn<CanvasAddon["onAddTextureAtlasCanvas"]>(),
+      onChangeTextureAtlas: vi.fn<CanvasAddon["onChangeTextureAtlas"]>(),
+    };
+  }
+
+  function setup() {
+    const terminal = new Terminal(),
+      container = document.createElement("div"),
+      element = container.appendChild(document.createElement("div")),
+      width = vi.spyOn(container, "clientWidth", "get").mockReturnValue(100),
+      height = vi.spyOn(container, "clientHeight", "get").mockReturnValue(80),
+      canvas = vi.fn(canvasRenderer),
+      loseContext = vi.fn(),
+      getExtension = vi.fn((name: string) =>
+        name === "WEBGL_lose_context" ? { loseContext } : null,
+      ),
+      getContext = vi.fn((kind: string) =>
+        kind === "webgl2" ? { getExtension } : null,
+      ),
+      afterAttach = vi.fn<(surface: HTMLCanvasElement) => void>(),
+      removeSurface = vi.fn((surface: HTMLCanvasElement) => {
+        surface.remove();
+      }),
+      onContextLoss = vi.fn((_listener: () => void) => ({ dispose: vi.fn() })),
+      webgl = vi.fn(() => {
+        const surface = Object.assign(document.createElement("canvas"), {
+          getContext,
+        });
+        return {
+          ...canvasRenderer(),
+          activate: vi.fn(() => {
+            element.appendChild(surface);
+            afterAttach(surface);
+          }),
+          dispose: vi.fn(() => {
+            removeSurface(surface);
+          }),
+          onContextLoss,
+          onRemoveTextureAtlasCanvas:
+            vi.fn<WebglAddon["onRemoveTextureAtlasCanvas"]>(),
+        } satisfies WebglAddon;
+      }),
+      addon = new Addon(container, canvas, webgl),
+      loss = (): void => {
+        const listener = onContextLoss.mock.lastCall?.[0];
+        if (!listener) throw new Error("No WebGL loss listener");
+        listener();
+      };
+    // The inner xterm element can keep its size when the observed container collapses.
+    vi.spyOn(element, "clientWidth", "get").mockReturnValue(100);
+    vi.spyOn(element, "clientHeight", "get").mockReturnValue(80);
+    // Use xterm's real addon manager and its reverse disposal order.
+    vi.spyOn(terminal, "element", "get").mockReturnValue(element);
+    onTestFinished(() => {
+      terminal.dispose();
+    });
+    terminal.loadAddon(addon);
+    return {
+      addon,
+      afterAttach,
+      canvas,
+      element,
+      getContext,
+      getExtension,
+      height,
+      loseContext,
+      loss,
+      removeSurface,
+      terminal,
+      webgl,
+      width,
+    };
+  }
+
+  it.each<"width" | "height">(["width", "height"])(
+    "waits for the next show when the container has zero %s before the resize notification",
+    (dimension) => {
+      const bed = setup();
+      bed.addon.use("webgl");
+      bed.addon.setVisible(true);
+      bed[dimension].mockReturnValue(0);
+      bed.loss();
+      expect(bed.webgl).toHaveBeenCalledOnce();
+      expect(bed.addon.renderer).toBe(bed.canvas.mock.results[0]?.value);
+
+      bed[dimension].mockReturnValue(100);
+      bed.addon.setVisible(true);
+      bed.addon.setVisible(true);
+      expect(bed.webgl).toHaveBeenCalledTimes(2);
+      expect(bed.addon.renderer).toBe(bed.webgl.mock.results[1]?.value);
+
+      bed.addon.setVisible(false);
+      bed.addon.setVisible(true);
+      expect(bed.webgl).toHaveBeenCalledTimes(2);
+      expect(bed.addon.renderer).toBe(bed.webgl.mock.results[1]?.value);
+    },
+  );
+
+  it("retries a visible loss once and stays on canvas through ordinary resizes", () => {
+    vi.useFakeTimers();
+    const { addon, canvas, loss, webgl } = setup();
+    addon.use("webgl");
+    loss(); // The first ResizeObserver notification has not arrived yet.
+    expect(webgl).toHaveBeenCalledTimes(2);
+    expect(canvas).not.toHaveBeenCalled();
+
+    addon.setVisible(true);
+    vi.advanceTimersByTime(119_999);
+    loss();
+    addon.setVisible(true);
+    expect(webgl).toHaveBeenCalledTimes(2);
+    expect(addon.renderer).toBe(canvas.mock.results[0]?.value);
+
+    vi.advanceTimersByTime(120_000);
+    addon.setVisible(true);
+    expect(webgl).toHaveBeenCalledTimes(2);
+    expect(addon.renderer).toBe(canvas.mock.results[0]?.value);
+
+    addon.setVisible(false);
+    addon.setVisible(true);
+    expect(webgl).toHaveBeenCalledTimes(3);
+    addon.setVisible(false);
+    addon.setVisible(true);
+    expect(webgl).toHaveBeenCalledTimes(3);
+    expect(addon.renderer).toBe(webgl.mock.results[2]?.value);
+    loss();
+    expect(webgl).toHaveBeenCalledTimes(4);
+  });
+
+  function visibleWebglPane() {
+    const pane = setup();
+    pane.addon.use("webgl");
+    pane.addon.setVisible(true);
+    return pane;
+  }
+
+  function contextPool(count: number) {
+    const panes = Array.from({ length: count }, visibleWebglPane),
+      live = [...panes],
+      fallen: typeof panes = [];
+
+    function settle(capacity: number): number {
+      // Chromium evicts the oldest context. An immediate replacement goes to
+      // the back of the queue. Bound both waves so a retry loop fails promptly.
+      let evictions = 0;
+      while (live.length > capacity && evictions < 2 * count) {
+        const oldest = live.shift();
+        if (!oldest) throw new Error("Missing context");
+        const allocations = oldest.webgl.mock.calls.length;
+        // xterm waits three seconds for restoration before reporting a loss.
+        vi.advanceTimersByTime(3_000);
+        oldest.loss();
+        if (oldest.webgl.mock.calls.length > allocations) live.push(oldest);
+        else {
+          expect(oldest.addon.renderer).toBe(
+            oldest.canvas.mock.results.at(-1)?.value,
+          );
+          fallen.push(oldest);
+        }
+        ++evictions;
+      }
+      expect(live).toHaveLength(capacity);
+      return evictions;
+    }
+
+    return { fallen, live, panes, settle };
+  }
+
+  it("restarts one of 17 visible panes when an outside context takes a slot after two quiet minutes", () => {
+    vi.useFakeTimers();
+    const { fallen, panes, settle } = contextPool(17);
+    expect(settle(16)).toBe(1);
+    expect(fallen).toHaveLength(1);
+
+    vi.advanceTimersByTime(120_001);
+    // The outside context leaves 15 slots. One pane retries with 15 surviving
+    // plugin contexts, then its neighbor sees the recent loss and falls back.
+    expect(settle(15)).toBe(2);
+    const restarted = panes.filter((pane) => pane.webgl.mock.calls.length > 1);
+    expect(restarted).toHaveLength(1);
+    expect(fallen).toHaveLength(2);
+  });
+
+  it("settles 20 visible panes and stays idle after showing a fallen pane", () => {
+    vi.useFakeTimers();
+    const { fallen, live, panes, settle } = contextPool(20);
+    // The four oldest fall back without retrying while 16 contexts survive.
+    expect(settle(16)).toBe(4);
+    expect(fallen).toHaveLength(4);
+    vi.advanceTimersByTime(120_000);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const returning = fallen.shift();
+    if (!returning) throw new Error("Missing fallen pane");
+    returning.addon.setVisible(false);
+    returning.addon.setVisible(true);
+    expect(returning.webgl).toHaveBeenCalledTimes(2);
+    expect(returning.addon.renderer).toBe(
+      returning.webgl.mock.results[1]?.value,
+    );
+    live.push(returning);
+    // The returning pane takes a seventeenth slot, so exactly one other pane
+    // falls back without allocating a replacement.
+    expect(settle(16)).toBe(1);
+    expect(fallen).toHaveLength(4);
+
+    vi.advanceTimersByTime(30_000);
+    // Only the explicit show allocated an extra context. All five losses were
+    // accounted for by the two eviction waves.
+    const allocations = panes.reduce(
+        (sum, pane) => sum + pane.webgl.mock.calls.length,
+        0,
+      ),
+      releases = panes.reduce(
+        (sum, pane) => sum + pane.loseContext.mock.calls.length,
+        0,
+      );
+    expect(allocations).toBe(21);
+    expect(releases).toBe(5);
+  });
+
+  it("allows a retry once fewer than 16 other panes hold WebGL contexts", () => {
+    vi.useFakeTimers();
+    const subject = visibleWebglPane(),
+      changing = visibleWebglPane();
+    for (let i = 0; i < 15; ++i) visibleWebglPane();
+    subject.loss();
+    expect(subject.webgl).toHaveBeenCalledOnce();
+    expect(subject.addon.renderer).toBe(subject.canvas.mock.results[0]?.value);
+
+    subject.addon.setVisible(false);
+    subject.addon.setVisible(true);
+    changing.addon.use("canvas");
+    subject.loss();
+    expect(subject.webgl).toHaveBeenCalledTimes(3);
+    expect(subject.addon.renderer).toBe(subject.webgl.mock.results[2]?.value);
+  });
+
+  it("remembers a hidden pane's loss for two minutes even if every pane closes", () => {
+    vi.useFakeTimers();
+    const neighbor = visibleWebglPane();
+    neighbor.height.mockReturnValue(0);
+    neighbor.loss();
+    neighbor.terminal.dispose();
+
+    vi.advanceTimersByTime(119_999);
+    const subject = visibleWebglPane();
+    subject.loss();
+    expect(subject.webgl).toHaveBeenCalledOnce();
+    expect(subject.addon.renderer).toBe(subject.canvas.mock.results[0]?.value);
+
+    subject.addon.setVisible(false);
+    subject.addon.setVisible(true);
+    // The subject's own loss must not erase the neighbor's timestamp.
+    subject.loss();
+    expect(subject.webgl).toHaveBeenCalledTimes(2);
+    expect(subject.addon.renderer).toBe(subject.canvas.mock.results[1]?.value);
+
+    vi.advanceTimersByTime(1);
+    subject.addon.setVisible(false);
+    subject.addon.setVisible(true);
+    // Only the subject's own losses are recent now.
+    subject.loss();
+    expect(subject.webgl).toHaveBeenCalledTimes(4);
+    expect(subject.addon.renderer).toBe(subject.webgl.mock.results[3]?.value);
+  });
+
+  it("renews the retry when a healthy WebGL renderer is hidden and shown", () => {
+    const { addon, loss, webgl } = setup();
+    addon.use("webgl");
+    loss();
+    addon.setVisible(false);
+    addon.setVisible(true);
+    expect(webgl).toHaveBeenCalledTimes(2);
+
+    loss();
+    expect(webgl).toHaveBeenCalledTimes(3);
+  });
+
+  it("retries a later loss after the replacement has been healthy for two minutes", () => {
+    vi.useFakeTimers();
+    const { addon, canvas, loss, webgl } = setup();
+    addon.use("webgl");
+    addon.setVisible(true);
+    loss();
+    expect(webgl).toHaveBeenCalledTimes(2);
+
+    vi.advanceTimersByTime(120_000);
+    expect(webgl).toHaveBeenCalledTimes(2);
+    loss();
+    expect(webgl).toHaveBeenCalledTimes(3);
+    expect(addon.renderer).toBe(webgl.mock.results[2]?.value);
+
+    loss();
+    expect(webgl).toHaveBeenCalledTimes(3);
+    expect(addon.renderer).toBe(canvas.mock.results[0]?.value);
+  });
+
+  it.each<"hide" | "canvas" | "dispose" | "fallback" | "close">([
+    "hide",
+    "canvas",
+    "dispose",
+    "fallback",
+    "close",
+  ])("cancels the replacement's stability timer on %s", (action) => {
+    const { addon, loss, terminal } = setup();
+    addon.use("webgl");
+    addon.setVisible(true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    loss();
+    expect(vi.getTimerCount()).toBe(1);
+
+    const actions = {
+      canvas: () => {
+        addon.use("canvas");
+      },
+      close: () => {
+        terminal.dispose();
+      },
+      dispose: () => {
+        addon.dispose();
+      },
+      fallback: loss,
+      hide: () => {
+        addon.setVisible(false);
+      },
+    };
+    actions[action]();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("restarts the stability timer when WebGL is selected during recovery", () => {
+    const { addon, loss } = setup();
+    addon.use("webgl");
+    addon.setVisible(true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    loss();
+    expect(vi.getTimerCount()).toBe(1);
+
+    vi.advanceTimersByTime(60_000);
+    addon.use("webgl");
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(60_000);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(60_000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([false, true])(
+    "keeps the canvas fallback across shows after WebGL allocation fails (recovering=%s)",
+    (recovering) => {
+      const { addon, canvas, loss, webgl } = setup();
+      if (recovering) addon.use("webgl");
+      vi.spyOn(console, "warn").mockImplementation(noop);
+      webgl.mockImplementationOnce(() => {
+        throw new Error("WebGL unavailable");
+      });
+      if (recovering) loss();
+      else addon.use("webgl");
+      expect(addon.renderer).toBe(canvas.mock.results[0]?.value);
+
+      addon.setVisible(false);
+      addon.setVisible(true);
+      addon.setVisible(false);
+      addon.setVisible(true);
+      expect(webgl).toHaveBeenCalledTimes(recovering ? 2 : 1);
+      expect(addon.renderer).toBe(canvas.mock.results[0]?.value);
+    },
+  );
+
+  it("keeps the canvas fallback across shows when the deferred WebGL supplier throws", () => {
+    const { addon, canvas, height, loss, webgl } = setup();
+    addon.use("webgl");
+    height.mockReturnValue(0);
+    loss();
+    expect(webgl).toHaveBeenCalledOnce();
+    expect(addon.renderer).toBe(canvas.mock.results[0]?.value);
+
+    vi.spyOn(console, "warn").mockImplementation(noop);
+    webgl.mockImplementationOnce(() => {
+      throw new Error("WebGL unavailable");
+    });
+    height.mockReturnValue(80);
+    addon.setVisible(false);
+    addon.setVisible(true);
+    expect(webgl).toHaveBeenCalledTimes(2);
+    expect(addon.renderer).toBe(canvas.mock.results[1]?.value);
+
+    addon.setVisible(false);
+    addon.setVisible(true);
+    expect(webgl).toHaveBeenCalledTimes(2);
+    expect(addon.renderer).toBe(canvas.mock.results[1]?.value);
+  });
+
+  it("releases the partial WebGL context when activation throws on show", () => {
+    const {
+      addon,
+      afterAttach,
+      canvas,
+      getContext,
+      height,
+      loseContext,
+      loss,
+      webgl,
+    } = setup();
+    vi.spyOn(console, "warn").mockImplementation(noop);
+    addon.use("webgl");
+    height.mockReturnValue(0);
+    loss();
+    expect(loseContext).toHaveBeenCalledOnce();
+    loseContext.mockClear();
+
+    afterAttach.mockImplementationOnce(() => {
+      throw new Error("WebGL activation failed after attaching the canvas");
+    });
+    height.mockReturnValue(80);
+    addon.setVisible(true);
+    expect(loseContext).toHaveBeenCalledOnce();
+    expect(getContext.mock.contexts.at(-1)).toBe(
+      afterAttach.mock.lastCall?.[0],
+    );
+    expect(addon.renderer).toBe(canvas.mock.results[1]?.value);
+
+    addon.setVisible(false);
+    addon.setVisible(true);
+    expect(webgl).toHaveBeenCalledTimes(2);
+    expect(addon.renderer).toBe(canvas.mock.results[1]?.value);
+    expect(loseContext).toHaveBeenCalledOnce();
+  });
+
+  it.each<"canvas" | "dom">(["canvas", "dom"])(
+    "honors the %s preference at startup and after a deferred retry",
+    (preference) => {
+      const { addon, height, loss, webgl } = setup();
+      addon.use(preference);
+      addon.setVisible(true);
+      expect(webgl).not.toHaveBeenCalled();
+
+      addon.use("webgl");
+      height.mockReturnValue(0);
+      loss();
+      addon.use(preference);
+      const selected = addon.renderer;
+      height.mockReturnValue(80);
+      loss(); // A stale notification from the discarded WebGL provider.
+      addon.setVisible(true);
+      expect(addon.renderer).toBe(selected);
+      expect(webgl).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each<"close" | "canvas" | "dom">(["close", "canvas", "dom"])(
+    "releases only the WebGL renderer's context on %s",
+    (action) => {
+      const {
+          addon,
+          element,
+          getContext,
+          getExtension,
+          loseContext,
+          terminal,
+        } = setup(),
+        other = document.createElement("canvas"),
+        otherContext = vi.spyOn(other, "getContext");
+      element.appendChild(other);
+      addon.use("webgl");
+
+      if (action === "close") terminal.dispose();
+      else addon.use(action);
+
+      expect(getContext).toHaveBeenCalledWith("webgl2");
+      expect(getExtension).toHaveBeenCalledExactlyOnceWith(
+        "WEBGL_lose_context",
+      );
+      expect(loseContext).toHaveBeenCalledOnce();
+      expect(otherContext).not.toHaveBeenCalled();
+
+      addon.dispose();
+      expect(loseContext).toHaveBeenCalledOnce();
+      expect(otherContext).not.toHaveBeenCalled();
+    },
+  );
+
+  it("releases the context and switches to canvas when WebGL disposal throws", () => {
+    const { addon, canvas, element, loseContext, removeSurface } = setup();
+    vi.spyOn(console, "warn").mockImplementation(noop);
+    addon.use("webgl");
+    const surface = element.querySelector("canvas");
+    if (!surface) throw new Error("Missing WebGL canvas");
+    removeSurface.mockImplementationOnce(() => {
+      throw new Error("WebGL disposal failed");
+    });
+
+    addon.use("canvas");
+    expect(loseContext).toHaveBeenCalledOnce();
+    expect(element.contains(surface)).toBe(false);
+    expect(addon.renderer).toBe(canvas.mock.results[0]?.value);
+  });
+
+  it("warns and switches to canvas when reading the old WebGL context throws", () => {
+    const { addon, canvas, getContext } = setup(),
+      error = new Error("WebGL context unavailable"),
+      warn = vi.spyOn(console, "warn").mockImplementation(noop);
+    addon.use("webgl");
+    getContext.mockImplementationOnce(() => {
+      throw error;
+    });
+
+    addon.use("canvas");
+    expect(warn).toHaveBeenCalledExactlyOnceWith(error);
+    expect(addon.renderer).toBe(canvas.mock.results[0]?.value);
+  });
+
+  it("can close during fallback and ignore a later show and stale loss", () => {
+    const { addon, getExtension, height, loss, webgl } = setup();
+    getExtension.mockReturnValue(null);
+    height.mockReturnValue(0);
+    addon.use("webgl");
+    loss();
+    addon.dispose();
+    height.mockReturnValue(80);
+    addon.setVisible(true);
+    loss();
+    expect(addon.renderer).toBeNull();
+    expect(webgl).toHaveBeenCalledOnce();
   });
 });
 
