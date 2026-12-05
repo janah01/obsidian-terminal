@@ -836,3 +836,147 @@ describe("XtermTerminalEmulator lifecycle", () => {
     }
   });
 });
+
+describe("XtermTerminalEmulator on ConPTY", () => {
+  const conPtyOptions = {
+    windowsPty: { backend: "conpty", buildNumber: 26100 },
+  } as const;
+
+  function conPtyEmulator(
+    dimensions: () => StubDimensions,
+    resize: Pseudoterminal["resize"],
+    win32Backend: Pseudoterminal["win32Backend"] = "conpty",
+  ): XtermTerminalEmulator<StubAddons> {
+    return new XtermTerminalEmulator(
+      document.createElement("div"),
+      vi.fn((): Pseudoterminal => ({
+        kill: vi.fn(),
+        onExit: Promise.resolve(0),
+        pipe: vi.fn(),
+        resize,
+        resizeIsAcknowledged: true,
+        win32Backend,
+      })),
+      undefined,
+      conPtyOptions,
+      stubAddons(dimensions),
+    );
+  }
+
+  async function resized(
+    emulator: XtermTerminalEmulator<StubAddons>,
+    required = true,
+  ): Promise<unknown> {
+    const resizing = emulator.resize(required).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1_000);
+    return resizing;
+  }
+
+  it("sends ConPTY every size the terminal took, one after another", async () => {
+    const dimensions = vi.fn(() => ({ cols: 100, rows: 24 })),
+      pending = Promise.withResolvers<undefined>(),
+      resize = vi
+        .fn<NonNullable<Pseudoterminal["resize"]>>()
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValue(undefined),
+      emulator = conPtyEmulator(dimensions, resize);
+    await emulator.pseudoterminal;
+    vi.useFakeTimers();
+    try {
+      const first = emulator.resize();
+      await vi.advanceTimersByTimeAsync(1_000);
+      dimensions.mockReturnValue({ cols: 60, rows: 24 });
+      const second = emulator.resize();
+      await vi.advanceTimersByTimeAsync(1_000);
+      dimensions.mockReturnValue({ cols: 90, rows: 24 });
+      const third = emulator.resize();
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      // ConPTY reflows at every size: none is skipped or sent early.
+      expect(emulator.terminal.cols).toBe(90);
+      expect(resize.mock.calls).toEqual([[100, 24]]);
+      pending.resolve(undefined);
+      await Promise.all([first, second, third]);
+      expect(resize.mock.calls).toEqual([
+        [100, 24],
+        [60, 24],
+        [90, 24],
+      ]);
+    } finally {
+      pending.resolve(undefined);
+      vi.useRealTimers();
+      await emulator.close(false);
+    }
+  });
+
+  it.each([true, false])(
+    "catches ConPTY up after a failed resize (required: %s)",
+    async (required) => {
+      vi.spyOn(console, "debug").mockImplementation(vi.fn());
+      const dimensions = vi.fn(() => ({ cols: 100, rows: 24 })),
+        error = new Error("resize failed"),
+        resize = vi
+          .fn<NonNullable<Pseudoterminal["resize"]>>()
+          .mockRejectedValueOnce(error)
+          .mockResolvedValue(undefined),
+        emulator = conPtyEmulator(dimensions, resize);
+      await emulator.pseudoterminal;
+      vi.useFakeTimers();
+      try {
+        expect(await resized(emulator, required)).toBe(
+          required ? error : undefined,
+        );
+        // The terminal keeps its size; ConPTY gets it on the next resize.
+        expect(await resized(emulator)).toBeUndefined();
+        expect(await resized(emulator)).toBeUndefined();
+        expect(resize.mock.calls).toEqual([
+          [100, 24],
+          [100, 24],
+        ]);
+      } finally {
+        vi.useRealTimers();
+        await emulator.close(false);
+      }
+    },
+  );
+
+  it.each([
+    { cursorY: 2, win32Backend: "conpty" },
+    { cursorY: 4, win32Backend: "legacy" },
+  ] as const)(
+    "puts the cursor on row $cursorY after a narrow and wide drag on $win32Backend",
+    async ({ cursorY, win32Backend }) => {
+      const dimensions = vi.fn(() => ({ cols: 20, rows: 5 })),
+        resize = vi.fn().mockResolvedValue(undefined),
+        emulator = conPtyEmulator(dimensions, resize, win32Backend),
+        { terminal } = emulator;
+      await emulator.pseudoterminal;
+      vi.useFakeTimers();
+      try {
+        await resized(emulator);
+        await new Promise<void>((resolve) => {
+          terminal.write(
+            `${["a", "b", "c", "d", "e"].map((char) => char.repeat(15)).join("\r\n")}\r\n> `,
+            resolve,
+          );
+          void vi.advanceTimersByTimeAsync(100);
+        });
+        dimensions.mockReturnValue({ cols: 10, rows: 5 });
+        await resized(emulator);
+        dimensions.mockReturnValue({ cols: 20, rows: 5 });
+        await resized(emulator);
+
+        // ConPTY's cursor is on row 2: the next line it writes goes there.
+        expect(terminal.buffer.normal.cursorY).toBe(cursorY);
+        expect(
+          terminal.buffer.normal
+            .getLine(terminal.buffer.normal.baseY + cursorY)
+            ?.translateToString(true),
+        ).toBe("> ");
+      } finally {
+        vi.useRealTimers();
+        await emulator.close(false);
+      }
+    },
+  );
+});

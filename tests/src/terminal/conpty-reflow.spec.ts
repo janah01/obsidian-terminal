@@ -1,0 +1,479 @@
+import { Terminal } from "@xterm/xterm";
+import { describe, expect, it } from "vitest";
+import {
+  type ConPtyGlyph,
+  ConPtyReflow,
+  type ConPtyRow,
+  type ConPtyScreen,
+  readConPtyScreen,
+  reflowConPtyScreen,
+  xtermReflowsForConPty,
+} from "../../../src/terminal/conpty-reflow.js";
+
+/** A glyph per character; CJK characters are wide. */
+function glyphs(text: string): ConPtyGlyph[] {
+  return Array.from(text, (char) => ({
+    blank: char === " ",
+    width: (char.codePointAt(0) ?? 0) >= 0x2e80 ? 2 : 1,
+  }));
+}
+
+/** A row from text; `~` at the end marks a row that wraps. */
+function row(text: string): ConPtyRow {
+  const wrapForced = text.endsWith("~");
+  return {
+    glyphs: glyphs(wrapForced ? text.slice(0, -1) : text),
+    padded: false,
+    wrapForced,
+  };
+}
+
+function screen(
+  columns: number,
+  rows: readonly string[],
+  cursorX: number,
+  cursorY: number,
+): ConPtyScreen {
+  return { columns, cursorX, cursorY, rows: rows.map(row) };
+}
+
+/** Each row as its cell count up to the last non-blank, `~` when it wraps. */
+function layout(value: ConPtyScreen): string[] {
+  return value.rows.map(({ glyphs: rowGlyphs, padded, wrapForced }) => {
+    let column = 0,
+      end = 0;
+    for (const glyph of rowGlyphs) {
+      column += glyph.width;
+      if (!glyph.blank) {
+        end = column;
+      }
+    }
+    return `${String(end)}${padded ? "p" : ""}${wrapForced ? "~" : ""}`;
+  });
+}
+
+async function write(terminal: Terminal, data: string): Promise<void> {
+  await new Promise<void>((resolve) => {
+    terminal.write(data, resolve);
+  });
+}
+
+function conPtyTerminal(columns: number, rows: number): Terminal {
+  return new Terminal({
+    allowProposedApi: true,
+    cols: columns,
+    rows,
+    scrollback: 1000,
+    windowsPty: { backend: "conpty", buildNumber: 26100 },
+  });
+}
+
+/** Every logical line of the normal buffer, joined across wrapped rows. */
+function lines(terminal: Terminal): string[] {
+  const { normal } = terminal.buffer,
+    ret: string[] = [];
+  for (let y = 0; y < normal.length; ++y) {
+    const line = normal.getLine(y);
+    if (!line) {
+      continue;
+    }
+    const text = line.translateToString(true).trimEnd(),
+      last = ret.pop();
+    if (line.isWrapped && last !== void 0) {
+      ret.push(`${last}${text}`);
+    } else {
+      ret.push(...(last === void 0 ? [] : [last]), text);
+    }
+  }
+  while (ret.at(-1) === "") {
+    ret.pop();
+  }
+  return ret;
+}
+
+describe("reflowConPtyScreen", () => {
+  it("moves the cursor up and leaves blank rows when lines unwrap", () => {
+    const narrow = screen(
+      10,
+      ["d".repeat(10) + "~", "ddddd", "e".repeat(10) + "~", "eeeee", "> "],
+      2,
+      4,
+    );
+
+    const wide = reflowConPtyScreen(narrow, 20, 5);
+
+    expect(layout(wide)).toEqual(["15", "15", "1", "0", "0"]);
+    expect([wide.cursorX, wide.cursorY]).toEqual([2, 2]);
+  });
+
+  it("drops rows off the top when the wrapped text no longer fits", () => {
+    const wide = screen(
+      20,
+      ["b".repeat(15), "c".repeat(15), "d".repeat(15), "e".repeat(15), "> "],
+      2,
+      4,
+    );
+
+    const narrow = reflowConPtyScreen(wide, 10, 5);
+
+    expect(layout(narrow)).toEqual(["10~", "5", "10~", "5", "1"]);
+    expect([narrow.cursorX, narrow.cursorY]).toEqual([2, 4]);
+  });
+
+  it("drops trailing blanks of an unwrapped row and keeps those of a wrapped one", () => {
+    const unwrapped = screen(4, ["ab  ", "cd"], 0, 1),
+      wrapped = screen(4, ["ab  ~", "cd"], 0, 1);
+
+    expect(layout(reflowConPtyScreen(unwrapped, 2, 4))).toEqual([
+      "2",
+      "2",
+      "0",
+      "0",
+    ]);
+    expect(layout(reflowConPtyScreen(wrapped, 2, 4))).toEqual([
+      "2~",
+      "0~",
+      "2",
+      "0",
+    ]);
+  });
+
+  it("keeps the cells up to the cursor on the cursor's row", () => {
+    const prompt = screen(8, ["C:\\>"], 6, 0);
+
+    const narrow = reflowConPtyScreen(prompt, 4, 3);
+
+    expect(layout(narrow)).toEqual(["4~", "0", "0"]);
+    expect([narrow.cursorX, narrow.cursorY]).toEqual([2, 1]);
+  });
+
+  it("moves a wide character that does not fit to the next row", () => {
+    const wide = screen(6, ["abc\u3042"], 0, 1);
+
+    const narrow = reflowConPtyScreen(wide, 4, 3);
+
+    expect(layout(narrow)).toEqual(["3p~", "2", "0"]);
+  });
+
+  it("never writes text below the cursor over the cursor's row", () => {
+    const text = screen(4, ["ab", "wxyz", "wxyz"], 2, 0);
+
+    const narrow = reflowConPtyScreen(text, 2, 3);
+
+    expect(layout(narrow)).toEqual(["0", "2~", "2"]);
+    expect([narrow.cursorX, narrow.cursorY]).toEqual([0, 0]);
+  });
+
+  it("puts the cursor rows above xterm.js's after a narrow and wide drag", () => {
+    // The reported case: a full screen of 140-character lines, narrowed to
+    // 81 columns and widened back to 152.
+    const rows = 59,
+      full = screen(
+        152,
+        [
+          ...Array.from({ length: 58 }, () => "x".repeat(140)),
+          "C:\\perf-3.31>",
+        ],
+        13,
+        58,
+      );
+
+    const back = reflowConPtyScreen(
+      reflowConPtyScreen(full, 81, rows),
+      152,
+      rows,
+    );
+
+    expect(back.cursorY).toBe(29);
+    expect(layout(back).slice(30)).toEqual(
+      Array.from({ length: 29 }, () => "0"),
+    );
+  });
+});
+
+describe("readConPtyScreen", () => {
+  it("reads wrapped rows and starts a line at the top row", async () => {
+    const terminal = conPtyTerminal(10, 4);
+    try {
+      // `A` takes rows 0 to 2; the screen starts at its second row.
+      await write(terminal, `Z\r\n${"A".repeat(25)}\r\n${"B".repeat(15)}`);
+
+      const model = readConPtyScreen(terminal.buffer.normal, 10, 4);
+
+      expect(
+        terminal.buffer.normal.getLine(terminal.buffer.normal.baseY)?.isWrapped,
+      ).toBe(true);
+      expect(layout(model)).toEqual(["10~", "5", "10~", "5"]);
+      expect([model.cursorX, model.cursorY]).toEqual([5, 3]);
+    } finally {
+      terminal.dispose();
+    }
+  });
+
+  it("marks wide glyphs and blank cells", async () => {
+    const terminal = conPtyTerminal(6, 2);
+    try {
+      await write(terminal, "a \u3042");
+
+      const [first] = readConPtyScreen(terminal.buffer.normal, 6, 2).rows;
+
+      expect(first?.glyphs.slice(0, 4)).toEqual([
+        { blank: false, width: 1 },
+        { blank: true, width: 1 },
+        { blank: false, width: 2 },
+        { blank: true, width: 1 },
+      ]);
+    } finally {
+      terminal.dispose();
+    }
+  });
+});
+
+describe("xtermReflowsForConPty", () => {
+  it.each([
+    { expected: true, windowsPty: { backend: "conpty", buildNumber: 26100 } },
+    { expected: true, windowsPty: { backend: "conpty" } },
+    { expected: false, windowsPty: { backend: "conpty", buildNumber: 19045 } },
+    { expected: false, windowsPty: { backend: "winpty", buildNumber: 26100 } },
+    { expected: false, windowsPty: {} },
+  ] as const)("is $expected for $windowsPty", ({ expected, windowsPty }) => {
+    const terminal = new Terminal({ allowProposedApi: true, windowsPty });
+    try {
+      expect(xtermReflowsForConPty(terminal)).toBe(expected);
+    } finally {
+      terminal.dispose();
+    }
+  });
+});
+
+describe("ConPtyReflow", () => {
+  /** Five 15-character lines and a prompt on a 20 by 5 terminal. */
+  async function promptAfterLines(): Promise<Terminal> {
+    const terminal = conPtyTerminal(20, 5);
+    await write(
+      terminal,
+      `${["a", "b", "c", "d", "e"].map((char) => char.repeat(15)).join("\r\n")}\r\n> `,
+    );
+    return terminal;
+  }
+
+  it("leaves the resize to xterm.js while no ConPTY session runs", async () => {
+    const terminal = await promptAfterLines(),
+      reflow = new ConPtyReflow(terminal);
+    try {
+      reflow.resize(10, 5);
+      reflow.resize(20, 5);
+
+      // xterm.js pulls the scrollback back: ConPTY's cursor is on row 2.
+      expect(terminal.buffer.normal.cursorY).toBe(4);
+      expect(reflow.takeSizes()).toEqual([]);
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+
+  it("puts the cursor on ConPTY's row after lines unwrap", async () => {
+    const terminal = await promptAfterLines(),
+      reflow = new ConPtyReflow(terminal);
+    reflow.active = true;
+    try {
+      const narrow = reflow.resize(10, 5),
+        wide = reflow.resize(20, 5);
+
+      const { normal } = terminal.buffer;
+      expect(narrow).toEqual({ conPtyCursorY: 4, shifted: 0 });
+      expect(wide).toEqual({ conPtyCursorY: 2, shifted: 2 });
+      expect([normal.cursorX, normal.cursorY]).toEqual([2, 2]);
+      expect(normal.getLine(normal.baseY + 2)?.translateToString(true)).toBe(
+        "> ",
+      );
+      expect(normal.getLine(normal.baseY + 4)?.translateToString(true)).toBe(
+        "",
+      );
+      // No text is lost: the rows went back into the scrollback.
+      expect(lines(terminal)).toEqual([
+        ...["a", "b", "c", "d", "e"].map((char) => char.repeat(15)),
+        ">",
+      ]);
+      expect(reflow.takeSizes()).toEqual([
+        [10, 5],
+        [20, 5],
+      ]);
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+
+  it("brings rows back from the scrollback when ConPTY's cursor moves down", async () => {
+    const terminal = await promptAfterLines(),
+      reflow = new ConPtyReflow(terminal);
+    reflow.active = true;
+    try {
+      reflow.resize(10, 5);
+      reflow.resize(20, 5);
+
+      const again = reflow.resize(10, 5);
+
+      const { normal } = terminal.buffer;
+      expect(again.conPtyCursorY).toBe(4);
+      expect(normal.cursorY).toBe(4);
+      expect(normal.getLine(normal.baseY + 4)?.translateToString(true)).toBe(
+        "> ",
+      );
+      expect(normal.getLine(normal.baseY)?.translateToString(true)).toBe(
+        "d".repeat(10),
+      );
+      expect(lines(terminal)).toEqual([
+        ...["a", "b", "c", "d", "e"].map((char) => char.repeat(15)),
+        ">",
+      ]);
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+
+  it("follows ConPTY through a drag without losing a line", async () => {
+    const rows = 20,
+      terminal = conPtyTerminal(60, rows),
+      reflow = new ConPtyReflow(terminal),
+      text = Array.from(
+        { length: 60 },
+        (_, index) => `L${String(index).padStart(2, "0")} ${"x".repeat(46)}`,
+      );
+    await write(terminal, `${text.join("\r\n")}\r\nC:\\>`);
+    reflow.active = true;
+    let model = readConPtyScreen(terminal.buffer.normal, 60, rows);
+    try {
+      for (const columns of [
+        57, 51, 44, 37, 31, 38, 47, 55, 60, 52, 41, 33, 45, 60,
+      ]) {
+        model = reflowConPtyScreen(model, columns, rows);
+        reflow.resize(columns, rows);
+
+        expect(terminal.buffer.normal.cursorY).toBe(model.cursorY);
+      }
+      expect(model.cursorY).toBeLessThan(rows - 1);
+      expect(lines(terminal)).toEqual([...text, "C:\\>"]);
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+
+  it("keeps ConPTY's screen between resizes until something is written", async () => {
+    // The screen starts in the middle of `A`. ConPTY has no row above it and
+    // reflows the rest of `A` as a line of its own; xterm.js joins it again.
+    const setUp = async (): Promise<[Terminal, ConPtyReflow]> => {
+      const terminal = conPtyTerminal(10, 5),
+        reflow = new ConPtyReflow(terminal);
+      await write(
+        terminal,
+        `Z\r\nY\r\n${"A".repeat(25)}\r\n${"B".repeat(15)}\r\n> `,
+      );
+      reflow.active = true;
+      reflow.resize(20, 5);
+      return [terminal, reflow];
+    };
+    const [kept, keptReflow] = await setUp(),
+      [written, writtenReflow] = await setUp();
+    try {
+      await write(written, "\x1b[0m");
+
+      expect(keptReflow.resize(10, 5).conPtyCursorY).toBe(4);
+      expect(writtenReflow.resize(10, 5).conPtyCursorY).toBe(3);
+    } finally {
+      keptReflow.dispose();
+      writtenReflow.dispose();
+      kept.dispose();
+      written.dispose();
+    }
+  });
+
+  it("does not move the alternate screen but still records the size", async () => {
+    const terminal = await promptAfterLines(),
+      reflow = new ConPtyReflow(terminal);
+    reflow.active = true;
+    try {
+      await write(terminal, "\x1b[?1049h");
+
+      expect(reflow.resize(10, 5)).toEqual({
+        conPtyCursorY: undefined,
+        shifted: 0,
+      });
+      expect(reflow.takeSizes()).toEqual([[10, 5]]);
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+
+  it("stops correcting when the terminal no longer runs ConPTY", async () => {
+    const terminal = await promptAfterLines(),
+      reflow = new ConPtyReflow(terminal);
+    reflow.active = true;
+    try {
+      terminal.options.windowsPty = {};
+
+      expect(reflow.correcting).toBe(false);
+      reflow.resize(10, 5);
+      reflow.resize(20, 5);
+      expect(terminal.buffer.normal.cursorY).toBe(4);
+      expect(reflow.takeSizes()).toEqual([]);
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+
+  it("resizes plainly when xterm.js internals are not as expected", async () => {
+    const terminal = await promptAfterLines(),
+      reflow = new ConPtyReflow(terminal),
+      service: unknown = Reflect.get(
+        Reflect.get(terminal, "_core") ?? {},
+        "_bufferService",
+      );
+    // A resize does not scroll, so xterm.js still works without it.
+    Object.defineProperty(service, "scroll", {
+      configurable: true,
+      value: void 0,
+    });
+    reflow.active = true;
+    try {
+      expect(reflow.resize(10, 5)).toEqual({
+        conPtyCursorY: undefined,
+        shifted: 0,
+      });
+      reflow.resize(20, 5);
+      expect(terminal.buffer.normal.cursorY).toBe(4);
+      expect(reflow.takeSizes()).toEqual([
+        [10, 5],
+        [20, 5],
+      ]);
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+
+  it("forgets the sizes and stops correcting once inactive", async () => {
+    const terminal = await promptAfterLines(),
+      reflow = new ConPtyReflow(terminal);
+    try {
+      reflow.active = true;
+      reflow.active = true;
+      reflow.resize(10, 5);
+      reflow.active = false;
+
+      expect(reflow.correcting).toBe(false);
+      expect(reflow.takeSizes()).toEqual([]);
+      reflow.resize(20, 5);
+      expect(terminal.buffer.normal.cursorY).toBe(4);
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+});

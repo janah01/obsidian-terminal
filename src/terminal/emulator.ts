@@ -25,6 +25,7 @@ import {
   TERMINAL_PTY_RESIZE_WAIT,
 } from "../magic.js";
 import { spawnPromise } from "../utils.js";
+import { ConPtyReflow } from "./conpty-reflow.js";
 import { applyEnv } from "./environment.js";
 import { ConPtyControlError, type Pseudoterminal } from "./pseudoterminal.js";
 import { writePromise } from "./utils.js";
@@ -94,7 +95,7 @@ export class XtermTerminalEmulator<A> {
         rows: number,
       ) => {
         try {
-          this.terminal.resize(columns, rows);
+          this.#conPtyReflow.resize(columns, rows);
           resolve();
         } catch (error) {
           reject(error);
@@ -120,7 +121,9 @@ export class XtermTerminalEmulator<A> {
               // The xterm resize lands before the backend resize.
               await xtermReady;
               const pty = await this.pseudoterminal;
-              if (
+              if (pty.resize && this.#conPtyReflow.correcting) {
+                await this.#resizeConPty(pty);
+              } else if (
                 pty.resize &&
                 (pty.resizeIsAcknowledged !== true ||
                   this.#lastPTYSize?.[0] !== columns ||
@@ -153,6 +156,9 @@ export class XtermTerminalEmulator<A> {
   #running = true;
   #lastPTYSize: readonly [columns: number, rows: number] | undefined;
   #ptyResizeGeneration = 0;
+  readonly #conPtyReflow: ConPtyReflow;
+  /** ConPTY resizes, one after another. */
+  #conPtyResizes: Promise<void> = Promise.resolve();
   readonly #opening = new AbortController();
   readonly #opened: Promise<Pseudoterminal>;
   readonly #ptyExit: Promise<void>;
@@ -171,6 +177,7 @@ export class XtermTerminalEmulator<A> {
     this.terminal = new xterm.Terminal(options);
     this.terminal.open(element);
     const { terminal } = this;
+    this.#conPtyReflow = new ConPtyReflow(terminal);
 
     const addons0 = Object.assign(
       {
@@ -209,6 +216,8 @@ export class XtermTerminalEmulator<A> {
     );
     this.pseudoterminal = this.#opened.then(async (pty0) => {
       await pty0.pipe(terminal);
+      // ConPTY's screen now follows the terminal's.
+      this.#conPtyReflow.active = pty0.win32Backend === "conpty";
       return pty0;
     });
     this.pseudoterminal.catch(noop);
@@ -254,6 +263,7 @@ export class XtermTerminalEmulator<A> {
     }
     // Piping may still attach listeners and addons; join it before disposal.
     await this.pseudoterminal.catch(noop);
+    this.#conPtyReflow.dispose();
     // Dispose outer addons before xterm.
     for (const addon of Object.values(this.addons).reverse()) {
       try {
@@ -287,6 +297,38 @@ export class XtermTerminalEmulator<A> {
         ]);
       }
     }
+  }
+
+  /**
+   * Send ConPTY every size the terminal took, in the order it took them.
+   * ConPTY reflows its screen at each size, and the terminal moved its cursor
+   * to the row ConPTY puts its own on, so ConPTY must take the same steps.
+   */
+  async #resizeConPty(pty: Pseudoterminal): Promise<void> {
+    const run = this.#conPtyResizes.then(async () => {
+      const reflow = this.#conPtyReflow,
+        sizes = reflow.takeSizes(),
+        { cols, rows } = this.terminal,
+        last = sizes.at(-1) ?? this.#lastPTYSize;
+      if (last?.[0] !== cols || last[1] !== rows) {
+        // ConPTY missed a size, after a failed resize: it jumps to this one.
+        sizes.push([cols, rows]);
+        reflow.invalidate();
+      }
+      for (const [columns, rows0] of sizes) {
+        ++this.#ptyResizeGeneration;
+        this.#lastPTYSize = void 0;
+        try {
+          await pty.resize?.(columns, rows0);
+        } catch (error) {
+          reflow.invalidate();
+          throw error;
+        }
+        this.#lastPTYSize = [columns, rows0];
+      }
+    });
+    this.#conPtyResizes = run.catch(noop);
+    await run;
   }
 
   public reopen(): void {
