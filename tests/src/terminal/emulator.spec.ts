@@ -987,7 +987,7 @@ describe("XtermTerminalEmulator on ConPTY", () => {
   );
 
   it.each([
-    { engine: "conhost", top: "" },
+    { engine: "conhost", top: "A".repeat(15) },
     { engine: "openconsole", top: "AAAAA" },
   ] as const)(
     "moves a line ConPTY cut short off the top row only on conhost: $engine",
@@ -1018,7 +1018,8 @@ describe("XtermTerminalEmulator on ConPTY", () => {
         await resized(emulator);
 
         // ConPTY's top line is the last 15 As: its repaint would write them
-        // over the row. On conhost the whole line is above it already.
+        // over the row. On conhost the whole line is above it already, and
+        // the row holds ConPTY's 15 As.
         const { normal } = terminal.buffer;
         expect(normal.getLine(normal.baseY)?.translateToString(true)).toBe(top);
         expect(normal.getLine(normal.baseY - 1)?.translateToString(true)).toBe(

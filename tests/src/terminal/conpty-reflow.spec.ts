@@ -780,6 +780,87 @@ describe("ConPtyReflow under a console host that repaints", () => {
     expect(guarded).toBe(1);
   });
 
+  it("puts ConPTY's whole first line in the rows it moves on a widen", async () => {
+    // At 20 columns ConPTY's first line is the 35 characters of `a` it kept:
+    // two rows, where xterm.js shows the end of all 45.
+    const rows = 5,
+      terminal = conPtyTerminal(10, rows),
+      reflow = new ConPtyReflow(terminal),
+      a = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHI";
+    await write(terminal, `Z\r\n${a}\r\n> `);
+    reflow.active = true;
+    reflow.repaints = true;
+    const conPty = reflowConPtyScreen(textScreen(terminal), 20, rows);
+    try {
+      expect(reflow.resize(20, rows).guarded).toBe(2);
+      const { normal } = terminal.buffer;
+      expect(
+        [0, 1].map((y) =>
+          normal.getLine(normal.baseY + y)?.translateToString(true),
+        ),
+      ).toEqual(conPty.rows.slice(0, 2).map(rowText));
+      await write(terminal, repaint(conPty, 10));
+
+      // `a` is whole, and the 35 characters follow it once more.
+      expect(lines(terminal)).toEqual(["Z", a, a.slice(10), ">"]);
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+
+  it("keeps the saved cursor on the prompt when it moves rows", async () => {
+    const terminal = conPtyTerminal(10, 5),
+      reflow = new ConPtyReflow(terminal);
+    await write(
+      terminal,
+      `Z\r\nY\r\n${"A".repeat(25)}\r\n${"B".repeat(15)}\r\n> \x1b7`,
+    );
+    reflow.active = true;
+    reflow.repaints = true;
+    try {
+      expect(reflow.resize(20, 5).guarded).toBe(1);
+      await write(terminal, "\x1b8*");
+
+      expect(lines(terminal).at(-1)).toBe("> *");
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+
+  it("keeps both lines through a narrow and two widens", async () => {
+    // At 5 columns ConPTY drops the start of `a`; the widen to 7 repaints
+    // only the new columns, over the rows that hold ConPTY's rest of `a`.
+    const rows = 6,
+      terminal = conPtyTerminal(11, rows),
+      reflow = new ConPtyReflow(terminal),
+      a = "abcdefghijklmnopqrstuvwxy",
+      b = "0123456789ABC";
+    await write(terminal, `${a}\r\n${b}\r\n> `);
+    reflow.active = true;
+    reflow.repaints = true;
+    let conPty = textScreen(terminal),
+      columns = 11;
+    try {
+      for (const next of [5, 7, 15]) {
+        reflow.resize(next, rows);
+        conPty = reflowConPtyScreen(conPty, next, rows);
+
+        expect(terminal.buffer.normal.cursorY).toBe(conPty.cursorY);
+        await write(terminal, repaint(conPty, columns));
+        columns = next;
+      }
+      const shown = lines(terminal);
+      expect(shown.indexOf(a)).toBeGreaterThanOrEqual(0);
+      expect(shown.indexOf(b)).toBeGreaterThan(shown.indexOf(a));
+      expect(shown.at(-1)).toBe(">");
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+
   it("leaves the line that reaches the cursor where it is", async () => {
     const terminal = conPtyTerminal(10, 2),
       reflow = new ConPtyReflow(terminal);
