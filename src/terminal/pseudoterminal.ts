@@ -364,6 +364,10 @@ export interface Pseudoterminal {
   readonly resize?: (columns: number, rows: number) => AsyncOrSync<void>;
   /** True when resize resolves once the size is sent to a host that applies it exactly. */
   readonly resizeIsAcknowledged?: boolean;
+  /** The host repaints the viewport even when sent its current size. */
+  readonly resizeRepaints?: boolean;
+  /** Unix PTYs signal the program only when the window size changes. */
+  readonly resizeSignalsChange?: boolean;
   /** The Windows backend in use. A ConHost fallback makes it differ from the
    * profile's, and the emulator must be configured for the one that runs. */
   readonly win32Backend?: Settings.Profile.Win32Backend | undefined;
@@ -422,6 +426,14 @@ export class RefPsuedoterminal<
 
   public get resizeIsAcknowledged(): boolean | undefined {
     return this.delegate.resizeIsAcknowledged;
+  }
+
+  public get resizeRepaints(): boolean | undefined {
+    return this.delegate.resizeRepaints;
+  }
+
+  public get resizeSignalsChange(): boolean | undefined {
+    return this.delegate.resizeSignalsChange;
   }
 
   public get consoleHost(): Promise<ConPtyConsoleHost> | undefined {
@@ -1526,6 +1538,7 @@ class UnixPseudoterminal implements Pseudoterminal {
   static readonly #cmdio = 3;
   public readonly shell;
   public readonly onExit;
+  public readonly resizeSignalsChange = true;
   readonly #foregroundListeners = new Set<ForegroundProgramListener>();
   #foregroundProgram: ForegroundProgram | null = null;
   /** Set while no report can come: not asked for at spawn, or the process
@@ -3018,6 +3031,7 @@ export class ConPtyPseudoterminal implements Pseudoterminal {
   public readonly shell;
   public readonly onExit;
   public readonly resizeIsAcknowledged = true;
+  public readonly resizeRepaints = true;
   /** The console host the session runs on, once the host is ready. */
   public readonly consoleHost: Promise<ConPtyConsoleHost>;
   protected readonly control;
@@ -3557,6 +3571,7 @@ class Win32Pseudoterminal implements Pseudoterminal {
   public readonly onExit;
   public readonly win32Backend: Settings.Profile.Win32Backend;
   public readonly resizeIsAcknowledged;
+  public readonly resizeRepaints;
   public readonly consoleHost;
   public readonly holdOutput;
   protected readonly delegate;
@@ -3571,6 +3586,10 @@ class Win32Pseudoterminal implements Pseudoterminal {
     this.delegate = delegate;
     this.resizeIsAcknowledged =
       delegate instanceof ConPtyPseudoterminal && delegate.resizeIsAcknowledged;
+    this.resizeRepaints =
+      delegate instanceof ConPtyPseudoterminal
+        ? delegate.resizeRepaints
+        : void 0;
     this.consoleHost =
       delegate instanceof ConPtyPseudoterminal ? delegate.consoleHost : void 0;
     this.holdOutput =

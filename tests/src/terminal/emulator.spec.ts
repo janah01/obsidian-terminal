@@ -8,7 +8,14 @@ import { PassThrough } from "node:stream";
 import { App } from "obsidian";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TerminalPlugin } from "../../../src/main.js";
-import { DisposerAddon } from "../../../src/terminal/emulator-addons.js";
+import {
+  DisposerAddon,
+  RendererAddon,
+} from "../../../src/terminal/emulator-addons.js";
+import {
+  whileExperimentEnabled,
+  type ExperimentSettings,
+} from "../../../src/experiments.js";
 import { XtermTerminalEmulator } from "../../../src/terminal/emulator.js";
 import * as environment from "../../../src/terminal/environment.js";
 import {
@@ -19,7 +26,8 @@ import {
   RefPsuedoterminal,
   WindowsNamedPipeControlChannel,
 } from "../../../src/terminal/pseudoterminal.js";
-import { tick } from "../../support/helpers.js";
+import { writePromise } from "../../../src/terminal/utils.js";
+import { microtasks, tick } from "../../support/helpers.js";
 
 // ConPTY consumes the plugin's context; plugin loading and UI setup are outside
 // this lifecycle test and would eagerly load unrelated rendering addons.
@@ -68,6 +76,920 @@ function stubAddons(
     serialize: Object.assign(new TestAddon(), { serialize: (): string => "" }),
   };
 }
+
+describe("Smooth resize", () => {
+  type Backend = "conpty" | "conhost" | "unix";
+  const backends: readonly Backend[] = ["conpty", "conhost", "unix"],
+    smoothBackends: readonly Backend[] = ["conpty", "unix"];
+  let close: (() => Promise<void>) | undefined;
+
+  afterEach(async () => {
+    try {
+      await close?.();
+    } finally {
+      close = undefined;
+      vi.useRealTimers();
+    }
+  });
+
+  function openSession(
+    on: boolean,
+    backend: Backend = "conpty",
+    options: {
+      readonly pipe?: () => Promise<void>;
+      readonly resizable?: boolean;
+      readonly webglHook?: boolean;
+    } = {},
+  ) {
+    vi.useFakeTimers();
+    let size = { cols: 80, rows: 24 },
+      enabled = on;
+    const changed = vi.fn<() => void>(),
+      event = vi.fn(() => ({ dispose: vi.fn() })),
+      canvas = {
+        activate: vi.fn(),
+        dispose: vi.fn(),
+        clearTextureAtlas: vi.fn(),
+        onAddTextureAtlasCanvas: event,
+        onChangeTextureAtlas: event,
+      },
+      pixels = document.createElement("canvas"),
+      device = {
+        _canvas: pixels,
+        _setCanvasDevicePixelDimensions:
+          vi.fn<(width: number, height: number) => void>(),
+      },
+      webgl = {
+        ...canvas,
+        ...(options.webglHook === false ? {} : { _renderer: device }),
+        onContextLoss: event,
+        onRemoveTextureAtlasCanvas: event,
+      },
+      renderer = new RendererAddon(
+        () => canvas,
+        () => webgl,
+      ),
+      resize = vi
+        .fn<(cols: number, rows: number) => Promise<void>>()
+        .mockResolvedValue(undefined),
+      emulator = new XtermTerminalEmulator(
+        document.createElement("div"),
+        vi.fn(() => ({
+          kill: vi.fn(),
+          onExit: Promise.resolve(0),
+          pipe: options.pipe ?? vi.fn().mockResolvedValue(undefined),
+          ...(options.resizable === false ? {} : { resize }),
+          resizeIsAcknowledged: backend === "conpty",
+          ...(backend === "conpty" ? { resizeRepaints: true } : {}),
+          ...(backend === "unix" ? { resizeSignalsChange: true } : {}),
+        })),
+        undefined,
+        undefined,
+        { ...stubAddons(() => size), renderer },
+      ),
+      enable = vi.spyOn(emulator, "startSmoothResize"),
+      redraw = vi.spyOn(renderer, "watchResize"),
+      subscribe = vi.fn(emulator.terminal.onResize),
+      settings: ExperimentSettings<"smoothResize"> = {
+        get value(): ExperimentSettings<"smoothResize">["value"] {
+          return { experiments: enabled ? { smoothResize: true } : {} };
+        },
+        onMutate(accessor, callback) {
+          changed.mockImplementation(() => {
+            callback(accessor(settings.value));
+          });
+          return vi.fn(() => {
+            changed.mockReset();
+          });
+        },
+      };
+    device._setCanvasDevicePixelDimensions.mockImplementation(
+      (width, height) => {
+        if (pixels.width === width && pixels.height === height) return;
+        pixels.width = width;
+        pixels.height = height;
+        emulator.terminal.refresh(0, emulator.terminal.rows - 1);
+      },
+    );
+    // xterm exposes this event as a getter. Keep its real subscription behind the spy.
+    Object.defineProperty(emulator.terminal, "onResize", {
+      configurable: true,
+      value: subscribe,
+    });
+    const dispose = whileExperimentEnabled(settings, "smoothResize", () =>
+      emulator.startSmoothResize(renderer),
+    );
+    close = async () => {
+      await emulator.close(false);
+      dispose();
+    };
+    return {
+      emulator,
+      resize,
+      enable,
+      redraw,
+      subscribe,
+      renderer,
+      device,
+      disable() {
+        enabled = false;
+        changed();
+      },
+      report(cols: number, rows = 24, required = true) {
+        size = { cols, rows };
+        return emulator.resize(required);
+      },
+    };
+  }
+
+  async function write(terminal: Terminal, data: string): Promise<void> {
+    const parsed = writePromise(terminal, data);
+    await vi.advanceTimersByTimeAsync(1);
+    await parsed;
+  }
+
+  async function enterAlternate(terminal: Terminal): Promise<void> {
+    await write(terminal, "\u001b[?1049h");
+    expect(terminal.buffer.active.type).toBe("alternate");
+  }
+
+  it.each([false, true])(
+    "runs the same width drag with the experiment set to %s",
+    async (on) => {
+      const session = openSession(on);
+      await session.emulator.pseudoterminal;
+      await enterAlternate(session.emulator.terminal);
+      await session.report(80);
+      const mid = session.report(90),
+        last = session.report(100);
+      expect(session.emulator.terminal.cols).toBe(on ? 100 : 80);
+      expect(session.enable).toHaveBeenCalledTimes(on ? 1 : 0);
+      expect(session.redraw).toHaveBeenCalledTimes(on ? 1 : 0);
+      if (!on) expect(session.subscribe).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(session.resize.mock.calls).toEqual(
+        on
+          ? [[80, 24]]
+          : [
+              [80, 24],
+              [100, 24],
+            ],
+      );
+      await vi.advanceTimersByTimeAsync(49);
+      const repeat = session.report(100);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(session.resize.mock.calls).toEqual([
+        [80, 24],
+        [100, 24],
+      ]);
+      await vi.advanceTimersByTimeAsync(100);
+      await Promise.all([mid, last, repeat]);
+    },
+  );
+
+  it("sends the latest width with a row change on the 100 ms rhythm", async () => {
+    const session = openSession(true);
+    await enterAlternate(session.emulator.terminal);
+    await session.report(80);
+    const width = session.report(90);
+    await vi.advanceTimersByTimeAsync(20);
+    const height = session.report(95, 30);
+    await vi.advanceTimersByTimeAsync(79);
+    expect(session.resize.mock.calls).toEqual([[80, 24]]);
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([width, height]);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [95, 30],
+    ]);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(session.resize).toHaveBeenCalledTimes(2);
+  });
+
+  it("holds the alternate-screen PTY until 150 ms after the last WebGL grid change", async () => {
+    const session = openSession(true),
+      { terminal } = session.emulator;
+    session.renderer.use("webgl");
+    await enterAlternate(terminal);
+    await vi.advanceTimersByTimeAsync(16);
+    await session.report(80);
+    const painted = vi.fn(() => [terminal.cols, session.device._canvas.width]),
+      resized = vi.fn(() => {
+        terminal.refresh(0, terminal.rows - 1);
+      });
+    terminal.onResize(resized);
+    terminal.onRender(painted);
+    const first = session.report(90);
+    expect(terminal.cols).toBe(90);
+    expect(painted).toHaveBeenCalledAfter(resized);
+    painted.mockClear();
+    session.device._setCanvasDevicePixelDimensions(321, 201);
+    expect(painted).toHaveBeenCalledOnce();
+    expect(painted).toHaveLastReturnedWith([90, 321]);
+    await vi.advanceTimersByTimeAsync(100);
+    const second = session.report(100);
+    expect(terminal.cols).toBe(100);
+    await vi.advanceTimersByTimeAsync(100);
+    const third = session.report(110);
+    expect(terminal.cols).toBe(110);
+    await vi.advanceTimersByTimeAsync(149);
+    expect(session.resize.mock.calls).toEqual([[80, 24]]);
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([first, second, third]);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [110, 24],
+    ]);
+  });
+
+  it.each(smoothBackends)(
+    "sends normal-screen columns on the 100 ms rhythm with %s",
+    async (backend) => {
+      const session = openSession(true, backend),
+        { terminal } = session.emulator;
+      await session.emulator.pseudoterminal;
+      await session.report(80);
+      for (const cols of [90, 100, 110]) {
+        const current = session.report(cols);
+        await vi.advanceTimersByTimeAsync(99);
+        expect(terminal.cols).toBe(backend === "unix" ? cols : cols - 10);
+        expect(session.resize).toHaveBeenLastCalledWith(cols - 10, 24);
+        await vi.advanceTimersByTimeAsync(1);
+        await current;
+        expect(terminal.cols).toBe(cols);
+        expect(session.resize).toHaveBeenLastCalledWith(cols, 24);
+      }
+      expect(session.resize.mock.calls).toEqual([
+        [80, 24],
+        [90, 24],
+        [100, 24],
+        [110, 24],
+      ]);
+    },
+  );
+
+  it("sends rows 100 ms apart during a drag and finishes at its last height", async () => {
+    const session = openSession(true, "unix");
+    await enterAlternate(session.emulator.terminal);
+    await session.report(80);
+    const start = self.performance.now(),
+      writes: (StubDimensions & { readonly time: number })[] = [],
+      reports: Promise<void>[] = [];
+    session.resize.mockImplementation((cols, rows) => {
+      writes.push({ time: self.performance.now() - start, cols, rows });
+      return Promise.resolve();
+    });
+    for (let rows = 25; rows <= 31; rows++) {
+      if (rows > 25) await vi.advanceTimersByTimeAsync(40);
+      reports.push(session.report(80, rows));
+    }
+    await vi.advanceTimersByTimeAsync(10);
+    expect(writes).toEqual([
+      { time: 100, cols: 80, rows: 27 },
+      { time: 200, cols: 80, rows: 29 },
+    ]);
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.all(reports);
+    expect(writes).toEqual([
+      { time: 100, cols: 80, rows: 27 },
+      { time: 200, cols: 80, rows: 29 },
+      { time: 300, cols: 80, rows: 31 },
+    ]);
+  });
+
+  it.each(smoothBackends)(
+    "flushes a held %s width when the program leaves the alternate screen",
+    async (backend) => {
+      const session = openSession(true, backend),
+        { terminal } = session.emulator;
+      await enterAlternate(terminal);
+      await session.report(80);
+      const width = session.report(94);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(session.resize.mock.calls).toEqual([[80, 24]]);
+      await write(terminal, "\u001b[?1049l");
+      expect(terminal.buffer.active.type).toBe("normal");
+      expect(session.resize.mock.calls).toEqual([
+        [80, 24],
+        [94, 24],
+      ]);
+      await width;
+      await vi.advanceTimersByTimeAsync(150);
+      expect(session.resize).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("restores the Unix rows immediately when the shell returns during a redraw", async () => {
+    const session = openSession(true, "unix"),
+      { terminal } = session.emulator;
+    await enterAlternate(terminal);
+    await session.report(80);
+    const away = session.report(70),
+      back = session.report(80);
+    await vi.advanceTimersByTimeAsync(151);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [80, 23],
+    ]);
+    await write(terminal, "\u001b[?1049l");
+    expect(terminal.buffer.active.type).toBe("normal");
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [80, 23],
+      [80, 24],
+    ]);
+    await Promise.all([away, back]);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(session.resize).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(backends)(
+    "handles repeated reports at a settled size with %s",
+    async (backend) => {
+      const session = openSession(true, backend);
+      await enterAlternate(session.emulator.terminal);
+      await session.report(80);
+      const repeat = session.report(80);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(session.resize.mock.calls).toEqual([[80, 24]]);
+      await vi.advanceTimersByTimeAsync(1);
+      await repeat;
+      expect(session.resize.mock.calls).toEqual(
+        backend === "conpty"
+          ? [[80, 24]]
+          : [
+              [80, 24],
+              [80, 24],
+            ],
+      );
+    },
+  );
+
+  it.each(backends)(
+    "returns to the original width on the alternate screen with %s",
+    async (backend) => {
+      const session = openSession(true, backend);
+      await enterAlternate(session.emulator.terminal);
+      await session.report(80);
+      const away = session.report(70);
+      expect(session.emulator.terminal.cols).toBe(
+        backend === "conhost" ? 80 : 70,
+      );
+      const back = session.report(80);
+      if (backend === "conhost") {
+        expect(session.redraw).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(99);
+        expect(session.resize.mock.calls).toEqual([[80, 24]]);
+        await vi.advanceTimersByTimeAsync(1);
+        await Promise.all([away, back]);
+        await vi.advanceTimersByTimeAsync(250);
+        expect(session.resize.mock.calls).toEqual([
+          [80, 24],
+          [80, 24],
+        ]);
+        return;
+      }
+      await vi.advanceTimersByTimeAsync(149);
+      expect(session.resize.mock.calls).toEqual([[80, 24]]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(session.resize.mock.calls[1]).toEqual([
+        80,
+        backend === "unix" ? 23 : 24,
+      ]);
+      await vi.advanceTimersByTimeAsync(59);
+      expect(session.resize).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await Promise.all([away, back]);
+      expect(session.resize.mock.calls.at(-1)).toEqual([80, 24]);
+      expect(session.resize).toHaveBeenCalledTimes(backend === "unix" ? 3 : 2);
+    },
+  );
+
+  it("restores the latest grid even when the temporary write is still pending at one row", async () => {
+    const session = openSession(true, "unix"),
+      pending = Promise.withResolvers<undefined>();
+    await enterAlternate(session.emulator.terminal);
+    await session.report(80, 1);
+    session.resize.mockReturnValueOnce(pending.promise);
+    const away = session.report(90, 1),
+      back = session.report(80, 1);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(session.resize).toHaveBeenLastCalledWith(80, 2);
+    const next = session.report(92, 3);
+    await vi.advanceTimersByTimeAsync(60);
+    await Promise.all([away, back, next]);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 1],
+      [80, 2],
+      [92, 3],
+    ]);
+    pending.resolve(undefined);
+  });
+
+  it("waits 250 ms between Unix redraw writes when a program prints during the width hold", async () => {
+    const session = openSession(true, "unix");
+    await enterAlternate(session.emulator.terminal);
+    await session.report(80);
+    const away = session.report(70),
+      back = session.report(80);
+    await vi.advanceTimersByTimeAsync(99);
+    await write(session.emulator.terminal, "progress");
+    await vi.advanceTimersByTimeAsync(50);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [80, 23],
+    ]);
+    await vi.advanceTimersByTimeAsync(249);
+    expect(session.resize).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([away, back]);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [80, 23],
+      [80, 24],
+    ]);
+  });
+
+  it("avoids a temporary Unix height when xterm reflows the normal screen", async () => {
+    const session = openSession(true, "unix"),
+      { terminal } = session.emulator;
+    await session.report(80);
+    const away = session.report(70);
+    expect(terminal.cols).toBe(70);
+    const back = session.report(80);
+    expect(terminal.cols).toBe(80);
+    await vi.advanceTimersByTimeAsync(500);
+    await Promise.all([away, back]);
+    expect(session.resize.mock.calls).toEqual([[80, 24]]);
+  });
+
+  it("restores the visible Unix grid while a trailing canvas resize is queued", async () => {
+    const session = openSession(true, "unix"),
+      { terminal } = session.emulator;
+    await enterAlternate(terminal);
+    await session.report(80);
+    const away = session.report(70),
+      back = session.report(80);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(session.resize).toHaveBeenLastCalledWith(80, 23);
+    session.renderer.use("canvas");
+    const current = session.report(91, 26),
+      trailing = session.report(95, 29);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(terminal.cols).toBe(91);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [80, 23],
+      [91, 26],
+    ]);
+    await vi.advanceTimersByTimeAsync(100);
+    await Promise.all([away, back, current, trailing]);
+    expect(terminal.cols).toBe(95);
+    expect(session.resize).toHaveBeenLastCalledWith(95, 29);
+  });
+
+  it("signals again if a second drag ends at the temporary Unix height", async () => {
+    const session = openSession(true, "unix");
+    await enterAlternate(session.emulator.terminal);
+    await session.report(80);
+    const away = session.report(90),
+      back = session.report(80);
+    await vi.advanceTimersByTimeAsync(150);
+    const next = session.report(80, 23);
+    await vi.advanceTimersByTimeAsync(149);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [80, 23],
+    ]);
+    await vi.advanceTimersByTimeAsync(61);
+    await Promise.all([away, back, next]);
+    expect(session.resize.mock.calls.slice(2)).toEqual([
+      [80, 22],
+      [80, 23],
+    ]);
+  });
+
+  it.each(["disable", "close"])(
+    "cleans up a half-finished Unix redraw on %s",
+    async (action) => {
+      const session = openSession(true, "unix");
+      await enterAlternate(session.emulator.terminal);
+      await session.report(80);
+      const away = session.report(90),
+        back = session.report(80);
+      await vi.advanceTimersByTimeAsync(150);
+      if (action === "disable") session.disable();
+      else {
+        await close?.();
+        close = undefined;
+      }
+      await vi.advanceTimersByTimeAsync(500);
+      await Promise.all([away, back]);
+      expect(session.resize.mock.calls).toEqual(
+        action === "disable"
+          ? [
+              [80, 24],
+              [80, 23],
+              [80, 24],
+            ]
+          : [
+              [80, 24],
+              [80, 23],
+            ],
+      );
+    },
+  );
+
+  it.each([
+    { action: "disable", gap: 60 },
+    { action: "disable", gap: 250 },
+    { action: "close", gap: 0 },
+  ])(
+    "handles $action before the temporary Unix height is sent (redraw gap $gap ms)",
+    async ({ action, gap }) => {
+      const session = openSession(true, "unix"),
+        { terminal } = session.emulator;
+      await enterAlternate(terminal);
+      // Entering the alternate screen itself counts as parsed output.
+      await vi.advanceTimersByTimeAsync(150);
+      await session.report(80);
+      const away = session.report(70),
+        back = session.report(80);
+      await vi.advanceTimersByTimeAsync(50);
+      if (gap === 250) await write(terminal, "progress");
+      expect(session.resize.mock.calls).toEqual([[80, 24]]);
+      if (action === "disable") {
+        session.disable();
+        expect(session.resize.mock.calls).toEqual([
+          [80, 24],
+          [80, 23],
+        ]);
+        await vi.advanceTimersByTimeAsync(gap - 1);
+        expect(session.resize).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(session.resize).toHaveBeenLastCalledWith(80, 24);
+      } else {
+        await close?.();
+        close = undefined;
+      }
+      await vi.advanceTimersByTimeAsync(500);
+      await Promise.all([away, back]);
+      expect(session.resize.mock.calls).toEqual(
+        action === "disable"
+          ? [
+              [80, 24],
+              [80, 23],
+              [80, 24],
+            ]
+          : [[80, 24]],
+      );
+    },
+  );
+
+  it("cancels the Unix restore when the terminal closes after a live disable", async () => {
+    const session = openSession(true, "unix");
+    await enterAlternate(session.emulator.terminal);
+    await session.report(80);
+    const away = session.report(70),
+      back = session.report(80);
+    await vi.advanceTimersByTimeAsync(150);
+    session.disable();
+    await close?.();
+    close = undefined;
+    await vi.advanceTimersByTimeAsync(500);
+    await Promise.all([away, back]);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [80, 23],
+    ]);
+  });
+
+  it("redraws a Unix grid that lands on the temporary height after disable", async () => {
+    const session = openSession(true, "unix");
+    await enterAlternate(session.emulator.terminal);
+    await session.report(80);
+    const away = session.report(70),
+      back = session.report(80);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(session.resize).toHaveBeenLastCalledWith(80, 23);
+    session.disable();
+    const shorter = session.report(80, 23);
+    await vi.advanceTimersByTimeAsync(59);
+    expect(session.resize).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(session.resize).toHaveBeenLastCalledWith(80, 22);
+    await vi.advanceTimersByTimeAsync(59);
+    expect(session.resize).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([away, back, shorter]);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [80, 23],
+      [80, 22],
+      [80, 23],
+    ]);
+  });
+
+  it("restores the ordinary resize method, acknowledgment and grid timing on disable", async () => {
+    const session = openSession(true),
+      { terminal } = session.emulator;
+    await enterAlternate(terminal);
+    await session.report(80);
+    const settled = session.report(90);
+    await vi.advanceTimersByTimeAsync(150);
+    await settled;
+    expect(Object.hasOwn(terminal, "resize")).toBe(true);
+    session.disable();
+    expect(Object.hasOwn(terminal, "resize")).toBe(false);
+    await session.report(90);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [90, 24],
+    ]);
+    const next = session.report(100);
+    await vi.advanceTimersByTimeAsync(99);
+    expect(terminal.cols).toBe(90);
+    expect(session.resize).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await next;
+    expect(terminal.cols).toBe(100);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [90, 24],
+      [100, 24],
+    ]);
+  });
+
+  it("keeps the canvas grid at 100 ms and discards a trailing canvas size after switching to DOM", async () => {
+    const session = openSession(true);
+    session.renderer.use("canvas");
+    await enterAlternate(session.emulator.terminal);
+    await session.report(80);
+    const first = session.report(90),
+      second = session.report(100);
+    expect(session.emulator.terminal.cols).toBe(80);
+    await vi.advanceTimersByTimeAsync(99);
+    expect(session.emulator.terminal.cols).toBe(80);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(session.emulator.terminal.cols).toBe(100);
+    expect(session.resize.mock.calls).toEqual([[80, 24]]);
+    const next = session.report(110),
+      trailing = session.report(115);
+    expect(session.emulator.terminal.cols).not.toBe(115);
+    session.renderer.use("dom");
+    const dom = session.report(120);
+    expect(session.emulator.terminal.cols).toBe(120);
+    await vi.advanceTimersByTimeAsync(150);
+    await Promise.all([first, second, next, trailing, dom]);
+    expect(session.emulator.terminal.cols).toBe(120);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [120, 24],
+    ]);
+  });
+
+  it("uses the ordinary grid and PTY rhythm if the WebGL internals are missing", async () => {
+    const session = openSession(true, "conpty", { webglHook: false });
+    session.renderer.use("webgl");
+    // Alternate-screen WebGL would otherwise fit the grid immediately.
+    await enterAlternate(session.emulator.terminal);
+    await session.report(80);
+    const width = session.report(90);
+    await vi.advanceTimersByTimeAsync(99);
+    expect(session.emulator.terminal.cols).toBe(80);
+    await vi.advanceTimersByTimeAsync(1);
+    await width;
+    expect(session.emulator.terminal.cols).toBe(90);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [90, 24],
+    ]);
+  });
+
+  it("a trailing ordinary resize cannot overwrite a newer experimental size", async () => {
+    const session = openSession(false);
+    await enterAlternate(session.emulator.terminal);
+    await session.report(80);
+    const older = session.report(90);
+    session.emulator.startSmoothResize(session.renderer);
+    const newer = session.report(100);
+    await vi.advanceTimersByTimeAsync(150);
+    await Promise.all([older, newer]);
+    expect(session.emulator.terminal.cols).toBe(100);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [100, 24],
+    ]);
+  });
+
+  it("does not nudge Unix rows when an ordinary width lands after enabling smooth resize", async () => {
+    const session = openSession(false, "unix"),
+      { terminal } = session.emulator;
+    await enterAlternate(terminal);
+    await session.report(80);
+    const ordinary = session.report(90);
+    expect(terminal.cols).toBe(80);
+    session.emulator.startSmoothResize(session.renderer);
+    await vi.advanceTimersByTimeAsync(100);
+    await ordinary;
+    expect(terminal.cols).toBe(90);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [90, 24],
+    ]);
+    const repeat = session.report(90);
+    await vi.advanceTimersByTimeAsync(500);
+    await repeat;
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [90, 24],
+      [90, 24],
+    ]);
+  });
+
+  it.each(backends)(
+    "fits the grid while %s piping is pending and delivers only its last size",
+    async (backend) => {
+      const piped = Promise.withResolvers<undefined>(),
+        session = openSession(true, backend, {
+          pipe: vi.fn(() => piped.promise),
+        }),
+        { terminal } = session.emulator,
+        fit = vi.spyOn(terminal, "resize");
+      await microtasks();
+      const first = session.report(90),
+        firstWidth = terminal.cols,
+        last = session.report(101, 28);
+      try {
+        expect(firstWidth).toBe(90);
+        await vi.advanceTimersByTimeAsync(200);
+        expect([terminal.cols, terminal.rows]).toEqual([101, 28]);
+        expect(session.resize).not.toHaveBeenCalled();
+      } finally {
+        piped.resolve(undefined);
+      }
+      await Promise.all([first, last]);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(session.resize.mock.calls).toEqual([[101, 28]]);
+      if (backend === "conhost")
+        expect(fit.mock.calls).toEqual([
+          [90, 24],
+          [101, 28],
+        ]);
+    },
+  );
+
+  it("discards a queued grid fit when the terminal closes during startup", async () => {
+    const piped = Promise.withResolvers<undefined>(),
+      session = openSession(true, "unix", { pipe: vi.fn(() => piped.promise) }),
+      fit = vi.spyOn(session.emulator.terminal, "resize");
+    await microtasks();
+    const first = session.report(90),
+      trailing = session.report(101),
+      closing = close?.();
+    piped.resolve(undefined);
+    await closing;
+    close = undefined;
+    expect(fit.mock.calls).toEqual([[90, 24]]);
+    await vi.advanceTimersByTimeAsync(100);
+    await Promise.all([first, trailing]);
+    expect(fit.mock.calls).toEqual([[90, 24]]);
+    expect(session.resize).not.toHaveBeenCalled();
+  });
+
+  it("rejects required reports and settles optional ones when the PTY fails to start", async () => {
+    const debug = vi.spyOn(self.console, "debug").mockImplementation(vi.fn()),
+      piped = Promise.withResolvers<undefined>(),
+      error = new Error("pipe failed"),
+      session = openSession(true, "unix", { pipe: vi.fn(() => piped.promise) }),
+      required = expect(session.report(90)).rejects.toBe(error),
+      optional = expect(
+        session.report(100, 24, false),
+      ).resolves.toBeUndefined();
+    piped.reject(error);
+    await vi.advanceTimersByTimeAsync(100);
+    await Promise.all([required, optional]);
+    expect(debug).toHaveBeenCalledWith(error);
+    debug.mockClear();
+    // Reports can keep arriving after a failed launch, including a mixed batch.
+    await session.report(102, 25, false);
+    expect(debug).toHaveBeenCalledWith(error);
+    expect(session.emulator.terminal.cols).toBe(102);
+    expect(session.emulator.terminal.rows).toBe(25);
+    const laterRequired = expect(session.report(110)).rejects.toBe(error),
+      laterOptional = session.report(110, 24, false);
+    await vi.advanceTimersByTimeAsync(100);
+    await Promise.all([laterRequired, laterOptional]);
+    expect(session.emulator.terminal.cols).toBe(110);
+    expect(session.resize).not.toHaveBeenCalled();
+  });
+
+  it("rejects every queued report when xterm cannot apply the canvas grid", async () => {
+    const session = openSession(true, "unix"),
+      error = new Error("grid resize failed");
+    session.renderer.use("canvas");
+    await session.report(80);
+    vi.spyOn(session.emulator.terminal, "resize").mockImplementationOnce(() => {
+      throw error;
+    });
+    const required = expect(session.report(90)).rejects.toBe(error),
+      optional = expect(session.report(100, 24, false)).rejects.toBe(error);
+    await vi.advanceTimersByTimeAsync(100);
+    await Promise.all([required, optional]);
+    expect(session.resize.mock.calls).toEqual([[80, 24]]);
+    expect(session.emulator.terminal.cols).toBe(80);
+  });
+
+  it("settles an alternate-screen drag immediately when the PTY has no resize method", async () => {
+    const session = openSession(true, "unix", { resizable: false }),
+      { terminal } = session.emulator,
+      pty = await session.emulator.pseudoterminal,
+      getResize = vi.fn<() => undefined>();
+    Object.defineProperty(pty, "resize", { get: getResize });
+    await enterAlternate(terminal);
+    await session.report(92, 28);
+    const settled = vi.fn(),
+      reports = Promise.all([session.report(80, 28), session.report(92, 28)]);
+    void reports.then(settled);
+    await microtasks();
+    expect(settled).toHaveBeenCalledOnce();
+    expect(getResize).toHaveReturnedWith(undefined);
+    expect([terminal.cols, terminal.rows]).toEqual([92, 28]);
+    const checks = getResize.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(getResize).toHaveBeenCalledTimes(checks);
+  });
+
+  it.each([true, false])(
+    "retries after an ordinary ConHost write fails (required %s)",
+    async (required) => {
+      const session = openSession(true, "conhost"),
+        error = new Error("ConHost resize failed");
+      await enterAlternate(session.emulator.terminal);
+      await session.report(80);
+      session.resize.mockRejectedValueOnce(error);
+      const report = session.report(90, 24, required),
+        outcome = required
+          ? expect(report).rejects.toBe(error)
+          : expect(report).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(100);
+      await outcome;
+      const retry = session.report(90);
+      await vi.advanceTimersByTimeAsync(100);
+      await retry;
+      expect(session.resize.mock.calls).toEqual([
+        [80, 24],
+        [90, 24],
+        [90, 24],
+      ]);
+    },
+  );
+
+  it("a late PTY failure cannot invalidate a newer acknowledgment of the same size", async () => {
+    const session = openSession(true),
+      pending = Promise.withResolvers<undefined>(),
+      error = new Error("old size failed");
+    await enterAlternate(session.emulator.terminal);
+    await session.report(80);
+    session.resize.mockReturnValueOnce(pending.promise);
+    const first = expect(session.report(90)).rejects.toBe(error);
+    await vi.advanceTimersByTimeAsync(150);
+    const retry = session.report(90);
+    await vi.advanceTimersByTimeAsync(100);
+    await retry;
+    pending.reject(error);
+    await first;
+    await session.report(90);
+    expect(session.resize.mock.calls).toEqual([
+      [80, 24],
+      [90, 24],
+      [90, 24],
+    ]);
+  });
+
+  it.each(smoothBackends)(
+    "reports a failed held %s write to required callers and retries the current size",
+    async (backend) => {
+      const session = openSession(true, backend),
+        error = new Error("resize failed");
+      await enterAlternate(session.emulator.terminal);
+      await session.report(80);
+      session.resize.mockRejectedValueOnce(error);
+      const required = expect(session.report(90)).rejects.toBe(error),
+        optional = session.report(90, 24, false);
+      await vi.advanceTimersByTimeAsync(150);
+      await Promise.all([required, optional]);
+      const retry = session.report(90);
+      await vi.advanceTimersByTimeAsync(100);
+      await retry;
+      expect(session.resize.mock.calls).toEqual([
+        [80, 24],
+        [90, 24],
+        [90, 24],
+      ]);
+    },
+  );
+});
 
 describe("XtermTerminalEmulator lifecycle", () => {
   it.each([
