@@ -282,8 +282,8 @@ describe("ConPtyReflow", () => {
         wide = reflow.resize(20, 5);
 
       const { normal } = terminal.buffer;
-      expect(narrow).toEqual({ conPtyCursorY: 4, shifted: 0 });
-      expect(wide).toEqual({ conPtyCursorY: 2, shifted: 2 });
+      expect(narrow).toEqual({ conPtyCursorY: 4, guarded: 0, shifted: 0 });
+      expect(wide).toEqual({ conPtyCursorY: 2, guarded: 0, shifted: 2 });
       expect([normal.cursorX, normal.cursorY]).toEqual([2, 2]);
       expect(normal.getLine(normal.baseY + 2)?.translateToString(true)).toBe(
         "> ",
@@ -401,6 +401,7 @@ describe("ConPtyReflow", () => {
 
       expect(reflow.resize(10, 5)).toEqual({
         conPtyCursorY: undefined,
+        guarded: 0,
         shifted: 0,
       });
       expect(reflow.takeSizes()).toEqual([[10, 5]]);
@@ -444,6 +445,7 @@ describe("ConPtyReflow", () => {
     try {
       expect(reflow.resize(10, 5)).toEqual({
         conPtyCursorY: undefined,
+        guarded: 0,
         shifted: 0,
       });
       reflow.resize(20, 5);
@@ -471,6 +473,162 @@ describe("ConPtyReflow", () => {
       expect(reflow.takeSizes()).toEqual([]);
       reflow.resize(20, 5);
       expect(terminal.buffer.normal.cursorY).toBe(4);
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  });
+});
+
+describe("ConPtyReflow under a console host that repaints", () => {
+  /** A glyph that keeps its character, so the repaint can write it. */
+  interface TextGlyph extends ConPtyGlyph {
+    readonly char: string;
+  }
+
+  function isTextGlyph(glyph: ConPtyGlyph): glyph is TextGlyph {
+    return "char" in glyph;
+  }
+
+  function rowText({ glyphs: rowGlyphs }: ConPtyRow): string {
+    return rowGlyphs
+      .map((glyph) => (isTextGlyph(glyph) ? glyph.char : " "))
+      .join("");
+  }
+
+  /** ConPTY's screen with text, from xterm.js's visible rows. */
+  function textScreen(terminal: Terminal): ConPtyScreen {
+    const { normal } = terminal.buffer,
+      rows: ConPtyRow[] = [];
+    for (let y = 0; y < terminal.rows; ++y) {
+      const line = normal.getLine(normal.baseY + y),
+        next = normal.getLine(normal.baseY + y + 1),
+        rowGlyphs: TextGlyph[] = [];
+      for (let x = 0; x < terminal.cols; ++x) {
+        const char = line?.getCell(x)?.getChars() ?? "";
+        rowGlyphs.push({ blank: char === "" || char === " ", char, width: 1 });
+      }
+      rows.push({
+        glyphs: rowGlyphs,
+        padded: false,
+        wrapForced: y + 1 < terminal.rows && (next?.isWrapped ?? false),
+      });
+    }
+    return {
+      columns: terminal.cols,
+      cursorX: normal.cursorX,
+      cursorY: normal.cursorY,
+      rows,
+    };
+  }
+
+  /**
+   * What the console host built into Windows writes after a resize: the whole
+   * screen when it shrank, else the new columns. A row that wraps runs on into
+   * the next, as the terminal wraps it.
+   */
+  function repaint(screen: ConPtyScreen, oldColumns: number): string {
+    const from = screen.columns < oldColumns ? 0 : oldColumns;
+    let ret = "",
+      wrapped = false;
+    screen.rows.forEach((screenRow, y) => {
+      if (!wrapped) {
+        ret += `\x1b[${String(y + 1)};${String(from + 1)}H`;
+      }
+      ret += rowText(screenRow).slice(from).trimEnd();
+      if (!screenRow.wrapForced) {
+        ret += "\x1b[K";
+      }
+      wrapped = screenRow.wrapForced && from === 0;
+    });
+    return `${ret}\x1b[${String(screen.cursorY + 1)};${String(screen.cursorX + 1)}H`;
+  }
+
+  /** 200 lines of 140 characters and a prompt, dragged as on Windows. */
+  async function drag(
+    repaints: boolean,
+    scrollback = 1000,
+  ): Promise<{
+    readonly guarded: number;
+    readonly lines: readonly string[];
+    readonly text: readonly string[];
+  }> {
+    const rows = 57,
+      terminal = new Terminal({
+        allowProposedApi: true,
+        cols: 152,
+        rows,
+        scrollback,
+        windowsPty: { backend: "conpty", buildNumber: 26100 },
+      }),
+      reflow = new ConPtyReflow(terminal),
+      text = Array.from(
+        { length: 200 },
+        (_, index) =>
+          `L${String(index + 1).padStart(3, "0")} ${"abcdefghij".repeat(14).slice(0, 131)} end`,
+      );
+    await write(terminal, `> run\r\n${text.join("\r\n")}\r\n\r\n> `);
+    reflow.active = true;
+    reflow.repaints = repaints;
+    let conPty = textScreen(terminal),
+      columns = 152,
+      guarded = 0;
+    try {
+      for (const next of [
+        143, 134, 126, 117, 107, 97, 86, 83, 91, 100, 109, 118, 127, 135, 146,
+        152, 143, 135, 125, 116, 107, 98, 88, 81, 90, 100, 109, 118, 127, 136,
+        144, 152,
+      ]) {
+        guarded += reflow.resize(next, rows).guarded;
+        conPty = reflowConPtyScreen(conPty, next, rows);
+
+        expect(terminal.buffer.normal.cursorY).toBe(conPty.cursorY);
+        await write(terminal, repaint(conPty, columns));
+        columns = next;
+      }
+      return { guarded, lines: lines(terminal), text };
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
+    }
+  }
+
+  it("loses the line whose start ConPTY dropped when nothing guards it", async () => {
+    const { lines: shown, text } = await drag(false);
+
+    expect(text.filter((line) => !shown.includes(line))).toEqual([text[172]]);
+  });
+
+  it("keeps every line above the repaint, at the cost of one row", async () => {
+    const { guarded, lines: shown, text } = await drag(true);
+
+    expect(text.filter((line) => !shown.includes(line))).toEqual([]);
+    expect(guarded).toBe(1);
+    // conhost's rest of the line shows below the whole line.
+    const rest = shown[shown.indexOf(text[172] ?? "") + 1] ?? "";
+    expect(rest).not.toBe("");
+    expect(text[172]?.endsWith(rest)).toBe(true);
+  });
+
+  it("keeps the lines it still holds when the scrollback is full", async () => {
+    const { guarded, lines: shown, text } = await drag(true, 100),
+      kept = text.filter((line) => shown.includes(line));
+
+    // Only the oldest lines are gone, as the scrollback drops them.
+    expect(kept.length).toBeGreaterThan(50);
+    expect(kept).toEqual(text.slice(-kept.length));
+    expect(guarded).toBe(1);
+  });
+
+  it("leaves the line that reaches the cursor where it is", async () => {
+    const terminal = conPtyTerminal(10, 2),
+      reflow = new ConPtyReflow(terminal);
+    await write(terminal, "A".repeat(25));
+    reflow.active = true;
+    reflow.repaints = true;
+    try {
+      expect(reflow.resize(20, 2).guarded).toBe(0);
+      expect(reflow.resize(10, 2).guarded).toBe(0);
     } finally {
       reflow.dispose();
       terminal.dispose();

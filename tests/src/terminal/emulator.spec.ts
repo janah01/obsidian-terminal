@@ -1110,10 +1110,12 @@ describe("XtermTerminalEmulator on ConPTY", () => {
     dimensions: () => StubDimensions,
     resize: Pseudoterminal["resize"],
     win32Backend: Pseudoterminal["win32Backend"] = "conpty",
+    consoleHost?: Pseudoterminal["consoleHost"],
   ): XtermTerminalEmulator<StubAddons> {
     return new XtermTerminalEmulator(
       document.createElement("div"),
       vi.fn((): Pseudoterminal => ({
+        consoleHost,
         kill: vi.fn(),
         onExit: Promise.resolve(0),
         pipe: vi.fn(),
@@ -1237,6 +1239,52 @@ describe("XtermTerminalEmulator on ConPTY", () => {
             .getLine(terminal.buffer.normal.baseY + cursorY)
             ?.translateToString(true),
         ).toBe("> ");
+      } finally {
+        vi.useRealTimers();
+        await emulator.close(false);
+      }
+    },
+  );
+
+  it.each([
+    { engine: "conhost", top: "" },
+    { engine: "openconsole", top: "AAAAA" },
+  ] as const)(
+    "moves a line ConPTY cut short off the top row only on conhost: $engine",
+    async ({ engine, top }) => {
+      const dimensions = vi.fn(() => ({ cols: 20, rows: 5 })),
+        resize = vi.fn().mockResolvedValue(undefined),
+        emulator = conPtyEmulator(
+          dimensions,
+          resize,
+          "conpty",
+          Promise.resolve({ detail: null, engine, fallback: null, path: null }),
+        ),
+        { terminal } = emulator;
+      await emulator.pseudoterminal;
+      vi.useFakeTimers();
+      try {
+        await resized(emulator);
+        await new Promise<void>((resolve) => {
+          terminal.write(
+            `Z\r\nY\r\n${"A".repeat(25)}\r\n${"B".repeat(15)}\r\n> `,
+            resolve,
+          );
+          void vi.advanceTimersByTimeAsync(100);
+        });
+        dimensions.mockReturnValue({ cols: 10, rows: 5 });
+        await resized(emulator);
+        dimensions.mockReturnValue({ cols: 20, rows: 5 });
+        await resized(emulator);
+
+        // ConPTY's top line is the last 15 As: its repaint would write them
+        // over the row. On conhost the whole line is above it already.
+        const { normal } = terminal.buffer;
+        expect(normal.getLine(normal.baseY)?.translateToString(true)).toBe(top);
+        expect(normal.getLine(normal.baseY - 1)?.translateToString(true)).toBe(
+          engine === "conhost" ? "AAAAA" : "A".repeat(20),
+        );
+        expect(normal.cursorY).toBe(2);
       } finally {
         vi.useRealTimers();
         await emulator.close(false);
