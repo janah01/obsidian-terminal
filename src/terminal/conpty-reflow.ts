@@ -800,11 +800,6 @@ export class ConPtyReflow {
     return this.#active && xtermReflowsForConPty(this.terminal);
   }
 
-  /** Whether xterm.js took any more sizes since the last queue drain. */
-  public get hasSizes(): boolean {
-    return this.#sizes.length !== 0;
-  }
-
   /** Sizes applied since the last call, oldest first, for ConPTY. */
   public takeSizes(): (readonly [columns: number, rows: number])[] {
     return this.#sizes.splice(0);
@@ -815,13 +810,8 @@ export class ConPtyReflow {
     this.#forget();
   }
 
-  /** Resize the terminal and move its viewport to ConPTY's cursor row.
-   * Smooth resize also records sizes on builds where xterm does not reflow. */
-  public resize(
-    columns: number,
-    rows: number,
-    trackUncorrectedSize = false,
-  ): ConPtyReflowResult {
+  /** Resize the terminal and move its viewport to ConPTY's cursor row. */
+  public resize(columns: number, rows: number): ConPtyReflowResult {
     const { terminal } = this,
       unchanged = { conPtyCursorY: void 0, guarded: 0, shifted: 0 };
     if (
@@ -830,13 +820,6 @@ export class ConPtyReflow {
     ) {
       if (!this.correcting) {
         this.#forget();
-        if (
-          this.#active &&
-          trackUncorrectedSize &&
-          (terminal.cols !== columns || terminal.rows !== rows)
-        ) {
-          this.#sizes.push([columns, rows]);
-        }
       }
       terminal.resize(columns, rows);
       return unchanged;

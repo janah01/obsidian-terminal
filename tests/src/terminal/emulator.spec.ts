@@ -238,9 +238,6 @@ describe("Smooth resize", () => {
       const mid = session.report(90),
         last = session.report(100);
       expect(session.emulator.terminal.cols).toBe(80);
-      expect(session.enable).toHaveBeenCalledTimes(on ? 1 : 0);
-      expect(session.redraw).toHaveBeenCalledTimes(on ? 1 : 0);
-      if (!on) expect(session.subscribe).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(100);
       expect(session.emulator.terminal.cols).toBe(100);
       expect(session.resize.mock.calls).toEqual([
@@ -256,13 +253,15 @@ describe("Smooth resize", () => {
       ]);
       await vi.advanceTimersByTimeAsync(100);
       await Promise.all([mid, last, repeat]);
+      expect(session.enable).toHaveBeenCalledTimes(on ? 1 : 0);
+      expect(session.redraw).toHaveBeenCalledTimes(on ? 1 : 0);
+      if (!on) expect(session.subscribe).not.toHaveBeenCalled();
     },
   );
 
   it.each([
     { screen: "normal", build: 26_100 },
     { screen: "alternate", build: 26_100 },
-    { screen: "alternate", build: 19_045 },
   ])(
     "queues every $screen grid size on ConPTY build $build, including across disable",
     async ({ screen, build }) => {
@@ -300,6 +299,45 @@ describe("Smooth resize", () => {
         [60, 24],
         [80, 24],
       ]);
+    },
+  );
+
+  it.each([19_045, 26_100])(
+    "writes uncorrected ConPTY fits directly after opening on build %i",
+    async (conPtyBuildNumber) => {
+      const session = openSession(true, "conpty", { conPtyBuildNumber }),
+        { terminal } = session.emulator,
+        pending = Promise.withResolvers<undefined>(),
+        grids: number[] = [];
+      await session.emulator.pseudoterminal;
+      await enterAlternate(terminal);
+      await session.report(80);
+      terminal.options.windowsPty = { backend: "conpty", buildNumber: 19_045 };
+      terminal.onResize(({ cols }) => {
+        grids.push(cols);
+      });
+      session.resize.mockReturnValueOnce(pending.promise);
+      const first = session.report(70);
+      try {
+        await vi.advanceTimersByTimeAsync(100);
+        const second = session.report(60);
+        await vi.advanceTimersByTimeAsync(100);
+        session.disable();
+        const third = session.report(80);
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(grids).toEqual([70, 60, 80]);
+        expect(session.resize.mock.calls).toEqual([
+          [80, 24],
+          [70, 24],
+          [60, 24],
+          [80, 24],
+        ]);
+        await Promise.all([second, third]);
+      } finally {
+        pending.resolve(undefined);
+      }
+      await first;
     },
   );
 
@@ -1146,6 +1184,57 @@ describe("Smooth resize", () => {
     },
   );
 
+  it.each([
+    { order: "before", outcome: "succeeds" },
+    { order: "before", outcome: "fails" },
+    { order: "after", outcome: "succeeds" },
+    { order: "after", outcome: "fails" },
+  ])(
+    "matches main with the option off when a queued resize $outcome $order a direct resize",
+    async ({ order, outcome }) => {
+      const session = openSession(false),
+        { terminal } = session.emulator,
+        queuedWrite = Promise.withResolvers<undefined>(),
+        directWrite = Promise.withResolvers<undefined>(),
+        error = new Error("queued resize failed"),
+        writes = [
+          [90, 24],
+          [100, 24],
+        ];
+      await session.emulator.pseudoterminal;
+      session.resize
+        .mockReturnValueOnce(queuedWrite.promise)
+        .mockReturnValueOnce(directWrite.promise);
+      const queued = session.report(90).catch((error0: unknown) => error0);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(session.resize.mock.calls).toEqual([[90, 24]]);
+
+      terminal.options.windowsPty = { backend: "conpty", buildNumber: 19_045 };
+      const direct = session.report(100);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(session.resize.mock.calls).toEqual(writes);
+
+      const settleQueued = async (): Promise<void> => {
+        if (outcome === "fails") queuedWrite.reject(error);
+        else queuedWrite.resolve(undefined);
+        expect(await queued).toBe(outcome === "fails" ? error : undefined);
+      };
+      if (order === "before") await settleQueued();
+      directWrite.resolve(undefined);
+      await direct;
+      if (order === "after") await settleQueued();
+
+      const repeat = session.report(100);
+      await vi.advanceTimersByTimeAsync(150);
+      await repeat;
+      // Main records the queued size on success and forgets it on failure.
+      // A direct write still pending at either event can confirm its size.
+      expect(session.resize.mock.calls).toEqual(
+        order === "after" ? [...writes, [100, 24]] : writes,
+      );
+    },
+  );
+
   it("forgets the PTY size when the grid resize fails, with the option off", async () => {
     const session = openSession(false, "conpty", { conPtyBuildNumber: 19_045 }),
       error = new Error("grid resize failed");
@@ -1155,8 +1244,9 @@ describe("Smooth resize", () => {
     vi.spyOn(session.emulator.terminal, "resize").mockImplementationOnce(() => {
       throw error;
     });
-    await session.report(100, 24, false).catch(() => undefined);
+    await expect(session.report(100, 24, false)).rejects.toBe(error);
     await vi.advanceTimersByTimeAsync(150);
+    expect(session.resize.mock.calls).toEqual([[90, 24]]);
     await session.report(90, 24, false);
     await vi.advanceTimersByTimeAsync(150);
     // The ordinary path sends the size again after any failure.

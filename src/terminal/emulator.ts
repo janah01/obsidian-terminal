@@ -156,36 +156,62 @@ function settleReports(
   }
 }
 
-/** Both resizers share the last write, including its acknowledgement. */
+/** Both resizers share the last attempted size and the acknowledged size. */
 class PTYSize {
-  public last?: GridSize;
-  public confirmed = false;
+  #last?: GridSize;
+  #acknowledged?: GridSize;
+
+  public get last(): GridSize | undefined {
+    return this.#last;
+  }
+
+  public get confirmed(): boolean {
+    return this.#last !== undefined && this.#last === this.#acknowledged;
+  }
 
   public matches(cols: number, rows: number): boolean {
-    return cols === this.last?.cols && rows === this.last.rows;
+    return cols === this.#last?.cols && rows === this.#last.rows;
+  }
+
+  public acknowledges(cols: number, rows: number): boolean {
+    return (
+      cols === this.#acknowledged?.cols && rows === this.#acknowledged.rows
+    );
+  }
+
+  public begin(cols: number, rows: number): GridSize {
+    const size = { cols, rows };
+    this.#last = size;
+    this.invalidate();
+    return size;
+  }
+
+  public acknowledge(size: GridSize, queued = false): void {
+    // A queued step records its size even if a direct write has started.
+    if (queued || this.#last === size) this.#acknowledged = size;
+  }
+
+  public invalidate(): void {
+    this.#acknowledged = undefined;
+  }
+
+  public forget(size = this.#last): void {
+    if (this.#last !== size) return;
+    this.#last = undefined;
+    this.invalidate();
   }
 
   public async write(
     pty: Pseudoterminal,
     cols: number,
     rows: number,
-    isCurrentOrdinaryResize?: () => boolean,
   ): Promise<void> {
-    const size = { cols, rows };
-    this.last = size;
-    this.confirmed = false;
+    const size = this.begin(cols, rows);
     try {
       await pty.resize?.(cols, rows);
-      if (this.last === size) this.confirmed = true;
+      this.acknowledge(size);
     } catch (error) {
-      if (this.last === size) {
-        this.last = undefined;
-        this.confirmed = false;
-      } else if (isCurrentOrdinaryResize?.()) {
-        // On the ordinary path, a failure invalidates an earlier acknowledgement.
-        // A newer write that is still pending can confirm its size afterwards.
-        this.confirmed = false;
-      }
+      this.forget(size);
       throw error;
     }
   }
@@ -215,7 +241,8 @@ class SmoothResize {
     private readonly ptySize: PTYSize,
     public mode: RendererAddon.RendererOption,
     private readonly resizeGrid: (cols: number, rows: number) => void,
-    private readonly resizeConPty?: () => Promise<void>,
+    private readonly conPtyReflow: ConPtyReflow,
+    private readonly resizeConPty: () => Promise<void>,
   ) {
     const listeners: IDisposable[] = [];
     this.#listeners = listeners;
@@ -318,7 +345,7 @@ class SmoothResize {
     )
       return;
     self.clearTimeout(this.#ptyTimer);
-    if (this.resizeConPty && this.pty.resize) {
+    if (this.conPtyReflow.correcting && this.pty.resize) {
       // The queue must see even a return to the last acknowledged size.
       this.#settleReports(this.resizeConPty);
       return;
@@ -429,11 +456,10 @@ class SmoothResize {
       ) {
         this.#nudge(cols, rows);
         restoring = true;
-      } else if (this.pty.resizeRepaints && !this.resizeConPty) {
+      } else if (this.pty.resizeRepaints && !this.conPtyReflow.correcting) {
         // A grid change outside this resizer can leave ConPTY behind.
         // Have the ordinary resizer send the handoff size even after a late ack.
-        this.ptySize.last = undefined;
-        this.ptySize.confirmed = false;
+        this.ptySize.forget();
       }
     }
     const redraw = restoring
@@ -459,7 +485,10 @@ export class XtermTerminalEmulator<A> {
         epoch: number,
       ) => {
         try {
-          if (epoch === this.#resizeEpoch) this.#resizeGrid(columns, rows);
+          if (epoch === this.#resizeEpoch) {
+            if (this.#smoothResize) this.#resizeGrid(columns, rows);
+            else this.#conPtyReflow.resize(columns, rows);
+          }
           resolve();
         } catch (error) {
           reject(error);
@@ -483,37 +512,27 @@ export class XtermTerminalEmulator<A> {
       ) => {
         resolve(
           (async (): Promise<void> => {
-            // A failed write clears its own acknowledgement in PTYSize.
-            let writing = false;
+            let directSize: GridSize | undefined;
             try {
               // The xterm resize lands before the backend resize.
               await xtermReady;
               const pty = await this.pseudoterminal;
               if (epoch !== this.#resizeEpoch || signal?.aborted) return;
-              if (
-                pty.resize &&
-                (this.#conPtyReflow.correcting || this.#trackUncorrectedConPty)
-              ) {
-                writing = true;
+              if (pty.resize && this.#conPtyReflow.correcting) {
                 await this.#resizeConPty(pty);
               } else if (
                 pty.resize &&
                 (pty.resizeIsAcknowledged !== true ||
-                  !this.#ptySize.confirmed ||
-                  !this.#ptySize.matches(columns, rows))
+                  !this.#ptySize.acknowledges(columns, rows))
               ) {
-                writing = true;
-                await this.#ptySize.write(
-                  pty,
-                  columns,
-                  rows,
-                  () => epoch === this.#resizeEpoch,
-                );
+                directSize = this.#ptySize.begin(columns, rows);
+                await pty.resize(columns, rows);
+                this.#ptySize.acknowledge(directSize);
               }
             } catch (error) {
-              // A failure before the write also forgets the acknowledged size.
-              if (!writing && epoch === this.#resizeEpoch)
-                this.#ptySize.confirmed = false;
+              if (directSize) this.#ptySize.forget(directSize);
+              // Any failure on the ordinary path invalidates the acknowledgement.
+              if (epoch === this.#resizeEpoch) this.#ptySize.invalidate();
               if (mustResizePseudoterminal) {
                 throw error;
               }
@@ -548,7 +567,6 @@ export class XtermTerminalEmulator<A> {
   readonly #conPtyReflow: ConPtyReflow;
   /** ConPTY resizes, one after another. */
   #conPtyResizes: Promise<void> = Promise.resolve();
-  #drainingSmoothConPty = false;
   #resizePaint?: { flush?: () => void };
   readonly #opening = new AbortController();
   readonly #opened: Promise<Pseudoterminal>;
@@ -758,9 +776,8 @@ export class XtermTerminalEmulator<A> {
                   this.#ptySize,
                   mode,
                   this.#resizeGrid,
-                  pty.win32Backend === "conpty"
-                    ? () => this.#resizeConPty(pty)
-                    : undefined,
+                  this.#conPtyReflow,
+                  () => this.#resizeConPty(pty),
                 );
             },
             (paint) => {
@@ -906,25 +923,10 @@ export class XtermTerminalEmulator<A> {
     ]);
   }
 
-  get #trackUncorrectedConPty(): boolean {
-    // Older builds still take every smooth fit. Finish delivering those
-    // sizes when the experiment is disabled during a write.
-    return (
-      this.#conPtyReflow.active &&
-      (this.#stopSmoothResize !== undefined || this.#drainingSmoothConPty)
-    );
-  }
-
   readonly #resizeGrid = (columns: number, rows: number): void => {
-    const reflow = this.#conPtyReflow,
-      track = this.#trackUncorrectedConPty;
-    if (
-      track &&
-      (columns !== this.terminal.cols || rows !== this.terminal.rows)
-    )
-      this.#drainingSmoothConPty = true;
-    if (!this.#smoothResize || !reflow.correcting) {
-      reflow.resize(columns, rows, track);
+    const reflow = this.#conPtyReflow;
+    if (!reflow.correcting) {
+      reflow.resize(columns, rows);
       return;
     }
     // Paint the final viewport, including the cursor correction and guard rows.
@@ -944,8 +946,6 @@ export class XtermTerminalEmulator<A> {
    * to the row ConPTY puts its own on, so ConPTY must take the same steps.
    */
   async #resizeConPty(pty: Pseudoterminal): Promise<void> {
-    if (this.#stopSmoothResize && this.#conPtyReflow.active)
-      this.#drainingSmoothConPty = true;
     const run = this.#conPtyResizes.then(async () => {
       const reflow = this.#conPtyReflow,
         sizes = reflow.takeSizes(),
@@ -953,29 +953,26 @@ export class XtermTerminalEmulator<A> {
         last = sizes.at(-1),
         inStep = last
           ? last[0] === cols && last[1] === rows
-          : this.#ptySize.confirmed && this.#ptySize.matches(cols, rows);
+          : this.#ptySize.acknowledges(cols, rows);
       if (!inStep) {
         // ConPTY missed a size, after a failed resize: it jumps to this one.
         sizes.push([cols, rows]);
         reflow.invalidate();
       }
       for (const [columns, rows0] of sizes) {
+        const size = this.#ptySize.begin(columns, rows0);
         try {
-          await this.#ptySize.write(pty, columns, rows0);
+          await pty.resize?.(columns, rows0);
         } catch (error) {
+          this.#ptySize.forget(size);
           reflow.invalidate();
           throw error;
         }
+        this.#ptySize.acknowledge(size, true);
       }
     });
-    const settled = run.catch(noop);
-    this.#conPtyResizes = settled;
-    try {
-      await run;
-    } finally {
-      if (this.#conPtyResizes === settled && !this.#conPtyReflow.hasSizes)
-        this.#drainingSmoothConPty = false;
-    }
+    this.#conPtyResizes = run.catch(noop);
+    await run;
   }
 
   public reopen(): void {
