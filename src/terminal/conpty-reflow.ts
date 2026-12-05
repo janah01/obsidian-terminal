@@ -440,6 +440,11 @@ export interface ConPtyReflowResult {
  * Resizes an xterm.js terminal that runs ConPTY so that its cursor ends on the
  * row ConPTY reflows its own cursor to. Every resize it applies must reach
  * ConPTY in the same order: {@link takeSizes} returns them.
+ *
+ * Between resizes without output it carries ConPTY's screen over, so it stays
+ * exact. After output it reads the screen from xterm.js again, which still has
+ * the whole of a line whose start ConPTY already dropped off the top; the next
+ * resize can then end one row off.
  */
 export class ConPtyReflow {
   #active = false;
