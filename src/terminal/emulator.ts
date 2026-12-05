@@ -16,6 +16,7 @@ import type {
   ITerminalOptions,
   Terminal,
 } from "@xterm/xterm";
+import get from "es-toolkit/compat/get";
 import { noop, throttle } from "es-toolkit/function";
 import type { ChildProcessByStdio } from "node:child_process";
 import type { AsyncOrSync } from "ts-essentials";
@@ -53,6 +54,38 @@ export const SUPPORTS_EXTERNAL_TERMINAL_EMULATOR = importable(
 export interface ExternalTerminalSpawnOptions {
   readonly cwd?: string | undefined;
   readonly environment?: readonly (readonly [string, string])[] | undefined;
+}
+
+interface HistorySnapshot {
+  readonly state: XtermTerminalEmulator.State;
+  readonly baseY: number;
+  readonly length: number;
+  readonly cursorX: number;
+  readonly cursorY: number;
+  readonly writeKey: string;
+}
+
+// An unknown xterm representation always falls back to fresh serialization.
+function historyWriteKey(terminal: Terminal): string | undefined {
+  const core: unknown = get(terminal, ["_core"]);
+  if (terminal.buffer.active.type === "normal") {
+    // xterm runs write callbacks before onWriteParsed. An in-place overwrite
+    // can already be visible with identical cursor and buffer dimensions.
+    return get(core, ["_writeBuffer", "_pendingData"]) === 0
+      ? "normal"
+      : undefined;
+  }
+  // SerializeAddon 0.14 appends the current SGR even with both exclusions.
+  // These attributes are shared by the normal and alternate screens.
+  const attrs: unknown = get(core, ["_inputHandler", "_curAttrData"]),
+    fg: unknown = get(attrs, ["fg"]),
+    bg: unknown = get(attrs, ["bg"]),
+    extended: unknown = get(attrs, ["extended", "ext"]);
+  return typeof fg === "number" &&
+    typeof bg === "number" &&
+    typeof extended === "number"
+    ? `${String(fg)}/${String(bg)}/${String(extended)}`
+    : undefined;
 }
 
 export async function spawnExternalTerminalEmulator(
@@ -151,6 +184,7 @@ export class XtermTerminalEmulator<A> {
   );
 
   #running = true;
+  #snapshot: HistorySnapshot | undefined;
   #lastPTYSize: readonly [columns: number, rows: number] | undefined;
   #ptyResizeGeneration = 0;
   readonly #opening = new AbortController();
@@ -171,6 +205,19 @@ export class XtermTerminalEmulator<A> {
     this.terminal = new xterm.Terminal(options);
     this.terminal.open(element);
     const { terminal } = this;
+    const invalidate = (): void => {
+        this.#snapshot = undefined;
+      },
+      invalidateNormal = (): void => {
+        if (this.#snapshot && terminal.buffer.active.type === "normal") {
+          invalidate();
+        }
+      };
+    terminal.onWriteParsed(invalidateNormal);
+    // Shrinking can discard lines below the cursor even if the cached size is restored.
+    terminal.onResize(invalidate);
+    // Includes reset() and switches in the middle of a single parsed write.
+    terminal.buffer.onBufferChange(invalidate);
 
     const addons0 = Object.assign(
       {
@@ -296,22 +343,43 @@ export class XtermTerminalEmulator<A> {
   }
 
   public serialize(): XtermTerminalEmulator.State {
-    const { normal } = this.terminal.buffer;
-    let scrollLine = normal.viewportY;
-
-    if (scrollLine === normal.baseY) {
-      scrollLine = XtermTerminalEmulator.State.SCROLL_LINE_BOTTOM;
+    const { terminal } = this,
+      { cols: columns, rows, buffer } = terminal,
+      { baseY, length, cursorX, cursorY, viewportY } = buffer.normal,
+      scrollLine =
+        viewportY === baseY
+          ? XtermTerminalEmulator.State.SCROLL_LINE_BOTTOM
+          : viewportY,
+      writeKey = historyWriteKey(terminal),
+      cached = this.#snapshot;
+    if (
+      cached &&
+      cached.state.columns === columns &&
+      cached.state.rows === rows &&
+      cached.state.scrollLine === scrollLine &&
+      cached.baseY === baseY &&
+      cached.length === length &&
+      cached.cursorX === cursorX &&
+      cached.cursorY === cursorY &&
+      cached.writeKey === writeKey
+    ) {
+      return cached.state;
     }
 
-    return deepFreeze({
-      columns: this.terminal.cols,
+    const state = deepFreeze({
+      columns,
       data: this.addons.serialize.serialize({
         excludeAltBuffer: true,
         excludeModes: true,
       }),
-      rows: this.terminal.rows,
+      rows,
       scrollLine,
     });
+    this.#snapshot =
+      writeKey === undefined
+        ? undefined
+        : { state, baseY, length, cursorX, cursorY, writeKey };
+    return state;
   }
 }
 export namespace XtermTerminalEmulator {
