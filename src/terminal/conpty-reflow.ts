@@ -31,7 +31,13 @@
  * normal buffer. Each is checked before use, and the plain resize runs when
  * one is missing.
  */
-import type { IBuffer, IBufferCell, IDisposable, Terminal } from "@xterm/xterm";
+import type {
+  IBuffer,
+  IBufferCell,
+  IDisposable,
+  IMarker,
+  Terminal,
+} from "@xterm/xterm";
 
 /**
  * The first Windows build whose ConPTY leaves line reflow to the terminal.
@@ -580,6 +586,37 @@ function guardTopRows(
   buffer.lines.splice(buffer.ybase, 0, ...blank);
 }
 
+/** Two rows with the same layout: glyph widths, blanks and wraps. */
+function sameLayout(row: ConPtyRow, other: ConPtyRow): boolean {
+  return (
+    row.wrapForced === other.wrapForced &&
+    row.padded === other.padded &&
+    row.glyphs.length === other.glyphs.length &&
+    row.glyphs.every((glyph, index) => {
+      const otherGlyph = other.glyphs[index];
+      return (
+        otherGlyph !== void 0 &&
+        glyph.blank === otherGlyph.blank &&
+        glyph.width === otherGlyph.width
+      );
+    })
+  );
+}
+
+/** ConPTY's screen after a resize, and what the terminal showed then. */
+interface Carried {
+  /** ConPTY's screen. */
+  readonly screen: ConPtyScreen;
+  /** The terminal's rows, read as a screen. */
+  readonly shown: ConPtyScreen;
+  /** The terminal's top row: how far output scrolled since. */
+  readonly top: IMarker;
+  /** The buffer holding the rows: a reset replaces it. */
+  readonly buffer: unknown;
+  /** Writes parsed by then. */
+  readonly writes: number;
+}
+
 /** What {@link ConPtyReflow.resize} did, for tests and diagnostics. */
 export interface ConPtyReflowResult {
   /** The cursor row ConPTY has after the resize, or `undefined` if unknown. */
@@ -595,18 +632,17 @@ export interface ConPtyReflowResult {
  * row ConPTY reflows its own cursor to. Every resize it applies must reach
  * ConPTY in the same order: {@link takeSizes} returns them.
  *
- * Between resizes without output it carries ConPTY's screen over, so it stays
- * exact. After output it reads the screen from xterm.js again, which still has
- * the whole of a line whose start ConPTY already dropped off the top; the next
- * resize can then end one row off.
+ * It carries ConPTY's screen from one resize to the next. ConPTY sends what
+ * changes on its screen, so where output since changed a row, it reads that
+ * row from xterm.js instead. xterm.js still shows the whole of a line whose
+ * start ConPTY already dropped off the top; if output changed those rows, the
+ * next resize can end rows off.
  */
 export class ConPtyReflow {
   #active = false;
   #writeListener: IDisposable | undefined;
-  /** ConPTY's screen after the last resize, while nothing was written since. */
-  #screen: ConPtyScreen | undefined;
+  #carried: Carried | undefined;
   #writes = 0;
-  #screenWrites = -1;
   readonly #sizes: (readonly [columns: number, rows: number])[] = [];
 
   /**
@@ -631,7 +667,7 @@ export class ConPtyReflow {
       return;
     }
     this.#active = value;
-    this.#screen = void 0;
+    this.#forget();
     if (value) {
       this.#writeListener = this.terminal.onWriteParsed(() => {
         ++this.#writes;
@@ -655,7 +691,7 @@ export class ConPtyReflow {
 
   /** Forget the model, for when ConPTY may not have taken a size. */
   public invalidate(): void {
-    this.#screen = void 0;
+    this.#forget();
   }
 
   /** Resize the terminal and move its viewport to ConPTY's cursor row. */
@@ -667,7 +703,7 @@ export class ConPtyReflow {
       (terminal.cols === columns && terminal.rows === rows)
     ) {
       if (!this.correcting) {
-        this.#screen = void 0;
+        this.#forget();
       }
       terminal.resize(columns, rows);
       return unchanged;
@@ -677,14 +713,11 @@ export class ConPtyReflow {
       { buffer } = terminal;
     if (!service || buffer.active !== buffer.normal) {
       // The alternate screen is not reflowed, by either side.
-      this.#screen = void 0;
+      this.#forget();
       terminal.resize(columns, rows);
       return unchanged;
     }
-    const before =
-        this.#screen && this.#screenWrites === this.#writes
-          ? this.#screen
-          : readConPtyScreen(buffer.normal, terminal.cols, terminal.rows),
+    const before = this.#conPtyScreen(service.buffers.normal, buffer.normal),
       { cut, screen: after } = reflowScreen(before, columns, rows),
       below = textBelowCursor(buffer.normal);
     terminal.resize(columns, rows);
@@ -710,9 +743,56 @@ export class ConPtyReflow {
         }
       }
     }
-    this.#screen = after;
-    this.#screenWrites = this.#writes;
+    this.#forget();
+    this.#carried = {
+      buffer: normal,
+      screen: after,
+      shown: readConPtyScreen(buffer.normal, columns, rows),
+      top: terminal.registerMarker(-buffer.normal.cursorY),
+      writes: this.#writes,
+    };
     return { conPtyCursorY: after.cursorY, guarded, shifted };
+  }
+
+  /**
+   * ConPTY's screen now: the one carried from the last resize, where the
+   * terminal still shows a row as it did then, moved up by the rows output
+   * scrolled; elsewhere the terminal's.
+   */
+  #conPtyScreen(normal: unknown, buffer: IBuffer): ConPtyScreen {
+    const { terminal } = this,
+      carried = this.#carried;
+    if (
+      carried !== void 0 &&
+      carried.buffer === normal &&
+      carried.screen.columns === terminal.cols &&
+      carried.screen.rows.length === terminal.rows
+    ) {
+      if (carried.writes === this.#writes) {
+        return carried.screen;
+      }
+      const now = readConPtyScreen(buffer, terminal.cols, terminal.rows),
+        scrolled = carried.top.isDisposed
+          ? -1
+          : buffer.baseY - carried.top.line;
+      if (scrolled >= 0 && scrolled < terminal.rows) {
+        return {
+          ...now,
+          rows: now.rows.map((row, y) => {
+            const then = carried.shown.rows[y + scrolled],
+              conPty = carried.screen.rows[y + scrolled];
+            return then && conPty && sameLayout(row, then) ? conPty : row;
+          }),
+        };
+      }
+      return now;
+    }
+    return readConPtyScreen(buffer, terminal.cols, terminal.rows);
+  }
+
+  #forget(): void {
+    this.#carried?.top.dispose();
+    this.#carried = void 0;
   }
 
   public dispose(): void {

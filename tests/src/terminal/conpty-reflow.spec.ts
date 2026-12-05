@@ -363,10 +363,16 @@ describe("ConPtyReflow", () => {
     }
   });
 
-  it("keeps ConPTY's screen between resizes until something is written", async () => {
-    // The screen starts in the middle of `A`. ConPTY has no row above it and
-    // reflows the rest of `A` as a line of its own; xterm.js joins it again.
-    const setUp = async (): Promise<[Terminal, ConPtyReflow]> => {
+  it.each([
+    ["nothing", void 0, 4],
+    ["output that changes no row", "\x1b[0m", 4],
+    // ConPTY clears its top row too: the rest of `A` is gone from it.
+    ["output that changes the top row", "\x1b7\x1b[1;1H\x1b[K\x1b8", 3],
+  ] as const)(
+    "carries ConPTY's screen over %s between resizes",
+    async (_what, output, cursorY) => {
+      // The screen starts in the middle of `A`. ConPTY has no row above it and
+      // reflows the rest of `A` as a line of its own; xterm.js joins it again.
       const terminal = conPtyTerminal(10, 5),
         reflow = new ConPtyReflow(terminal);
       await write(
@@ -374,21 +380,37 @@ describe("ConPtyReflow", () => {
         `Z\r\nY\r\n${"A".repeat(25)}\r\n${"B".repeat(15)}\r\n> `,
       );
       reflow.active = true;
-      reflow.resize(20, 5);
-      return [terminal, reflow];
-    };
-    const [kept, keptReflow] = await setUp(),
-      [written, writtenReflow] = await setUp();
-    try {
-      await write(written, "\x1b[0m");
+      try {
+        reflow.resize(20, 5);
+        if (output !== void 0) {
+          await write(terminal, output);
+        }
 
-      expect(keptReflow.resize(10, 5).conPtyCursorY).toBe(4);
-      expect(writtenReflow.resize(10, 5).conPtyCursorY).toBe(3);
+        expect(reflow.resize(10, 5).conPtyCursorY).toBe(cursorY);
+        expect(terminal.buffer.normal.cursorY).toBe(cursorY);
+      } finally {
+        reflow.dispose();
+        terminal.dispose();
+      }
+    },
+  );
+
+  it("follows ConPTY's long cut line through a resize after output", async () => {
+    // At 100 columns ConPTY's first line is the 81 As it still has, while
+    // xterm.js shows the last row of all 101.
+    const terminal = conPtyTerminal(10, 10),
+      reflow = new ConPtyReflow(terminal);
+    await write(terminal, `${"A".repeat(101)}\r\n> `);
+    reflow.active = true;
+    try {
+      reflow.resize(100, 10);
+      await write(terminal, "\x1b[0m");
+
+      expect(reflow.resize(10, 10).conPtyCursorY).toBe(9);
+      expect(terminal.buffer.normal.cursorY).toBe(9);
     } finally {
-      keptReflow.dispose();
-      writtenReflow.dispose();
-      kept.dispose();
-      written.dispose();
+      reflow.dispose();
+      terminal.dispose();
     }
   });
 
