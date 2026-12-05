@@ -1,0 +1,412 @@
+{
+ "about": "Every run of the measurements in the pull request. build 'base' is the WebGL context-loss fix the pull request is stacked on (main.js sha256 acd3cb85...), 'branch' is this pull request (main.js sha256 88a4b319...). load1 is the 1-minute load average of the Mac at the start of the run. Pass 3 of the first three cases ran while a CPU load test (45 busy processes) also ran on the Mac; pass 4 was added on a quiet Mac.",
+ "runs": [
+  {
+   "build": "base",
+   "case": "20 idle terminals, 30 s",
+   "pass": 1,
+   "load1": 41.29,
+   "lostContextsWhileIdle": 0,
+   "rendererCpuSeconds": 0.413,
+   "lostContextsWhileOpening": 4
+  },
+  {
+   "build": "branch",
+   "case": "20 idle terminals, 30 s",
+   "pass": 1,
+   "load1": 9.32,
+   "lostContextsWhileIdle": 0,
+   "rendererCpuSeconds": 0.389,
+   "lostContextsWhileOpening": 0
+  },
+  {
+   "build": "base",
+   "case": "20 idle terminals, 30 s",
+   "pass": 2,
+   "load1": 4.05,
+   "lostContextsWhileIdle": 0,
+   "rendererCpuSeconds": 0.368,
+   "lostContextsWhileOpening": 4
+  },
+  {
+   "build": "branch",
+   "case": "20 idle terminals, 30 s",
+   "pass": 2,
+   "load1": 3.36,
+   "lostContextsWhileIdle": 0,
+   "rendererCpuSeconds": 0.425,
+   "lostContextsWhileOpening": 0
+  },
+  {
+   "build": "base",
+   "case": "20 idle terminals, 30 s",
+   "pass": 3,
+   "load1": 4.77,
+   "lostContextsWhileIdle": 0,
+   "rendererCpuSeconds": 0.331,
+   "lostContextsWhileOpening": 4
+  },
+  {
+   "build": "branch",
+   "case": "20 idle terminals, 30 s",
+   "pass": 3,
+   "load1": 61.2,
+   "lostContextsWhileIdle": 0,
+   "rendererCpuSeconds": 0.32,
+   "lostContextsWhileOpening": 0
+  },
+  {
+   "build": "base",
+   "case": "20 idle terminals, 30 s",
+   "pass": 4,
+   "load1": 33.18,
+   "lostContextsWhileIdle": 0,
+   "rendererCpuSeconds": 0.397,
+   "lostContextsWhileOpening": 4
+  },
+  {
+   "build": "branch",
+   "case": "20 idle terminals, 30 s",
+   "pass": 4,
+   "load1": 8.48,
+   "lostContextsWhileIdle": 0,
+   "rendererCpuSeconds": 0.417,
+   "lostContextsWhileOpening": 0
+  },
+  {
+   "build": "base",
+   "case": "21st terminal opened beside 20, 30 s",
+   "pass": 1,
+   "load1": 22.3,
+   "lostContextsOfTerminalInView": 1,
+   "lostContextsInWindow": 5,
+   "terminalInViewOnWebglAtEnd": 0
+  },
+  {
+   "build": "branch",
+   "case": "21st terminal opened beside 20, 30 s",
+   "pass": 1,
+   "load1": 5.93,
+   "lostContextsOfTerminalInView": 0,
+   "lostContextsInWindow": 0,
+   "terminalInViewOnWebglAtEnd": 1
+  },
+  {
+   "build": "base",
+   "case": "21st terminal opened beside 20, 30 s",
+   "pass": 2,
+   "load1": 3.96,
+   "lostContextsOfTerminalInView": 1,
+   "lostContextsInWindow": 5,
+   "terminalInViewOnWebglAtEnd": 0
+  },
+  {
+   "build": "branch",
+   "case": "21st terminal opened beside 20, 30 s",
+   "pass": 2,
+   "load1": 2.42,
+   "lostContextsOfTerminalInView": 0,
+   "lostContextsInWindow": 0,
+   "terminalInViewOnWebglAtEnd": 1
+  },
+  {
+   "build": "base",
+   "case": "21st terminal opened beside 20, 30 s",
+   "pass": 3,
+   "load1": 26.83,
+   "lostContextsOfTerminalInView": 1,
+   "lostContextsInWindow": 5,
+   "terminalInViewOnWebglAtEnd": 0
+  },
+  {
+   "build": "branch",
+   "case": "21st terminal opened beside 20, 30 s",
+   "pass": 3,
+   "load1": 80.0,
+   "lostContextsOfTerminalInView": 0,
+   "lostContextsInWindow": 0,
+   "terminalInViewOnWebglAtEnd": 1
+  },
+  {
+   "build": "base",
+   "case": "21st terminal opened beside 20, 30 s",
+   "pass": 4,
+   "load1": 17.16,
+   "lostContextsOfTerminalInView": 1,
+   "lostContextsInWindow": 5,
+   "terminalInViewOnWebglAtEnd": 0
+  },
+  {
+   "build": "branch",
+   "case": "21st terminal opened beside 20, 30 s",
+   "pass": 4,
+   "load1": 6.28,
+   "lostContextsOfTerminalInView": 0,
+   "lostContextsInWindow": 0,
+   "terminalInViewOnWebglAtEnd": 1
+  },
+  {
+   "build": "base",
+   "case": "21st terminal opened beside 20, recorded",
+   "pass": 1,
+   "load1": 3.64,
+   "blankFramesOfTerminalInView": 2,
+   "lostContextsOfTerminalInView": 1
+  },
+  {
+   "build": "branch",
+   "case": "21st terminal opened beside 20, recorded",
+   "pass": 1,
+   "load1": 3.67,
+   "blankFramesOfTerminalInView": 1,
+   "lostContextsOfTerminalInView": 0
+  },
+  {
+   "build": "base",
+   "case": "21st terminal opened beside 20, recorded",
+   "pass": 2,
+   "load1": 3.4,
+   "blankFramesOfTerminalInView": 2,
+   "lostContextsOfTerminalInView": 1
+  },
+  {
+   "build": "branch",
+   "case": "21st terminal opened beside 20, recorded",
+   "pass": 2,
+   "load1": 3.46,
+   "blankFramesOfTerminalInView": 1,
+   "lostContextsOfTerminalInView": 0
+  },
+  {
+   "build": "base",
+   "case": "21st terminal opened beside 20, recorded",
+   "pass": 3,
+   "load1": 3.0,
+   "blankFramesOfTerminalInView": 2,
+   "lostContextsOfTerminalInView": 1
+  },
+  {
+   "build": "branch",
+   "case": "21st terminal opened beside 20, recorded",
+   "pass": 3,
+   "load1": 3.83,
+   "blankFramesOfTerminalInView": 1,
+   "lostContextsOfTerminalInView": 0
+  },
+  {
+   "build": "base",
+   "case": "tab sweep through 20 tabs, recorded",
+   "pass": 1,
+   "load1": 15.01,
+   "tabsBlankForWholeVisit": 0,
+   "lostContextsDuringSweep": 19,
+   "tabsShownOnCanvas": 19,
+   "tabsNotOnWebglAtEndOfVisit": 0
+  },
+  {
+   "build": "branch",
+   "case": "tab sweep through 20 tabs, recorded",
+   "pass": 1,
+   "load1": 4.79,
+   "tabsBlankForWholeVisit": 1,
+   "lostContextsDuringSweep": 0,
+   "tabsShownOnCanvas": 19,
+   "tabsNotOnWebglAtEndOfVisit": 0
+  },
+  {
+   "build": "base",
+   "case": "tab sweep through 20 tabs, recorded",
+   "pass": 2,
+   "load1": 3.8,
+   "tabsBlankForWholeVisit": 1,
+   "lostContextsDuringSweep": 19,
+   "tabsShownOnCanvas": 19,
+   "tabsNotOnWebglAtEndOfVisit": 0
+  },
+  {
+   "build": "branch",
+   "case": "tab sweep through 20 tabs, recorded",
+   "pass": 2,
+   "load1": 5.38,
+   "tabsBlankForWholeVisit": 11,
+   "lostContextsDuringSweep": 0,
+   "tabsShownOnCanvas": 19,
+   "tabsNotOnWebglAtEndOfVisit": 0
+  },
+  {
+   "build": "base",
+   "case": "tab sweep through 20 tabs, recorded",
+   "pass": 3,
+   "load1": 52.76,
+   "tabsBlankForWholeVisit": 3,
+   "lostContextsDuringSweep": 19,
+   "tabsShownOnCanvas": 19,
+   "tabsNotOnWebglAtEndOfVisit": 0
+  },
+  {
+   "build": "branch",
+   "case": "tab sweep through 20 tabs, recorded",
+   "pass": 3,
+   "load1": 97.4,
+   "tabsBlankForWholeVisit": 6,
+   "lostContextsDuringSweep": 0,
+   "tabsShownOnCanvas": 19,
+   "tabsNotOnWebglAtEndOfVisit": 0
+  },
+  {
+   "build": "base",
+   "case": "tab sweep through 20 tabs, recorded",
+   "pass": 4,
+   "load1": 12.02,
+   "tabsBlankForWholeVisit": 2,
+   "lostContextsDuringSweep": 19,
+   "tabsShownOnCanvas": 19,
+   "tabsNotOnWebglAtEndOfVisit": 0
+  },
+  {
+   "build": "branch",
+   "case": "tab sweep through 20 tabs, recorded",
+   "pass": 4,
+   "load1": 4.88,
+   "tabsBlankForWholeVisit": 2,
+   "lostContextsDuringSweep": 0,
+   "tabsShownOnCanvas": 19,
+   "tabsNotOnWebglAtEndOfVisit": 0
+  },
+  {
+   "build": "base",
+   "case": "tab sweep through 20 tabs, screenshots at 100, 300 and 900 ms",
+   "pass": 1,
+   "load1": 3.42,
+   "tabsWithoutTextAt100ms": 2,
+   "tabsWithoutTextAt300ms": 0,
+   "tabsWithoutTextAt900ms": 0
+  },
+  {
+   "build": "branch",
+   "case": "tab sweep through 20 tabs, screenshots at 100, 300 and 900 ms",
+   "pass": 1,
+   "load1": 2.56,
+   "tabsWithoutTextAt100ms": 6,
+   "tabsWithoutTextAt300ms": 0,
+   "tabsWithoutTextAt900ms": 0
+  },
+  {
+   "build": "base",
+   "case": "tab sweep through 20 tabs, screenshots at 100, 300 and 900 ms",
+   "pass": 2,
+   "load1": 3.35,
+   "tabsWithoutTextAt100ms": 0,
+   "tabsWithoutTextAt300ms": 0,
+   "tabsWithoutTextAt900ms": 0
+  },
+  {
+   "build": "branch",
+   "case": "tab sweep through 20 tabs, screenshots at 100, 300 and 900 ms",
+   "pass": 2,
+   "load1": 3.11,
+   "tabsWithoutTextAt100ms": 5,
+   "tabsWithoutTextAt300ms": 0,
+   "tabsWithoutTextAt900ms": 0
+  },
+  {
+   "build": "base",
+   "case": "tab sweep through 20 tabs, screenshots at 100, 300 and 900 ms",
+   "pass": 3,
+   "load1": 2.87,
+   "tabsWithoutTextAt100ms": 2,
+   "tabsWithoutTextAt300ms": 0,
+   "tabsWithoutTextAt900ms": 0
+  },
+  {
+   "build": "branch",
+   "case": "tab sweep through 20 tabs, screenshots at 100, 300 and 900 ms",
+   "pass": 3,
+   "load1": 4.2,
+   "tabsWithoutTextAt100ms": 5,
+   "tabsWithoutTextAt300ms": 0,
+   "tabsWithoutTextAt900ms": 0
+  },
+  {
+   "build": "base",
+   "case": "tab sweep through 20 tabs, screenshots at 100, 300 and 900 ms, with timing",
+   "pass": null,
+   "tabsWithoutTextAt100ms": 2,
+   "tabsWithoutTextAt300ms": 0,
+   "tabsWithoutTextAt900ms": 0,
+   "showCallMsMedian": 0,
+   "showCallMsMax": 14.7,
+   "firstRenderAfterShowMsMedian": 98.7,
+   "firstRenderAfterShowMsMax": 109.9,
+   "lostContexts": 0,
+   "terminalsOnCanvasAtEnd": 4
+  },
+  {
+   "build": "base",
+   "case": "tab sweep through 20 tabs, screenshots at 100, 300 and 900 ms, with timing",
+   "pass": null,
+   "tabsWithoutTextAt100ms": 1,
+   "tabsWithoutTextAt300ms": 0,
+   "tabsWithoutTextAt900ms": 0,
+   "showCallMsMedian": 0,
+   "showCallMsMax": 13.9,
+   "firstRenderAfterShowMsMedian": 90.6,
+   "firstRenderAfterShowMsMax": 110.5,
+   "lostContexts": 0,
+   "terminalsOnCanvasAtEnd": 4
+  },
+  {
+   "build": "branch",
+   "case": "tab sweep through 20 tabs, screenshots at 100, 300 and 900 ms, with timing",
+   "pass": null,
+   "tabsWithoutTextAt100ms": 8,
+   "tabsWithoutTextAt300ms": 0,
+   "tabsWithoutTextAt900ms": 0,
+   "showCallMsMedian": 14.7,
+   "showCallMsMax": 18.3,
+   "firstRenderAfterShowMsMedian": 40.5,
+   "firstRenderAfterShowMsMax": 103.5,
+   "lostContexts": 0,
+   "terminalsOnCanvasAtEnd": 4
+  },
+  {
+   "build": "branch",
+   "case": "tab sweep through 20 tabs, screenshots at 100, 300 and 900 ms, with timing",
+   "pass": null,
+   "tabsWithoutTextAt100ms": 5,
+   "tabsWithoutTextAt300ms": 0,
+   "tabsWithoutTextAt900ms": 0,
+   "showCallMsMedian": 15.1,
+   "showCallMsMax": 16,
+   "firstRenderAfterShowMsMedian": 37.3,
+   "firstRenderAfterShowMsMax": 104.4,
+   "lostContexts": 0,
+   "terminalsOnCanvasAtEnd": 4
+  },
+  {
+   "build": "base",
+   "case": "21st terminal opened beside 20, recorded, the clip in this pull request",
+   "pass": 4,
+   "terminalInViewOnWebglAtEnd": false,
+   "lostContextsOfTerminalInView": 1,
+   "lostContextsInWindow": 5,
+   "blankFramesOfTerminalInView": 2,
+   "blankSpansOfTerminalInViewMs": [
+    9.5,
+    19.1
+   ]
+  },
+  {
+   "build": "branch",
+   "case": "21st terminal opened beside 20, recorded, the clip in this pull request",
+   "pass": 4,
+   "terminalInViewOnWebglAtEnd": true,
+   "lostContextsOfTerminalInView": 0,
+   "lostContextsInWindow": 0,
+   "blankFramesOfTerminalInView": 1,
+   "blankSpansOfTerminalInViewMs": [
+    6.9
+   ]
+  }
+ ]
+}
