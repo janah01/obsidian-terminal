@@ -2131,7 +2131,9 @@ describe("src/terminal/view.ts", () => {
               terminal.dispose();
             }),
             pseudoterminal: new Promise<never>(() => {}),
-            resize: vi.fn().mockResolvedValue(undefined),
+            resize: vi.fn(async () => {
+              terminal.resize(terminal.cols + 1, terminal.rows);
+            }),
             serialize,
             terminal,
           });
@@ -2142,9 +2144,18 @@ describe("src/terminal/view.ts", () => {
         serialize,
         stylesReady,
         view,
-        setProfile: (profile: Settings.Profile) =>
+        setProfile: (
+          profile: Settings.Profile,
+          incomingSerial: TerminalView.State["serial"] = null,
+        ) =>
           view.setState(
-            { [type]: { ...TerminalView.State.DEFAULT, profile } },
+            {
+              [type]: {
+                ...TerminalView.State.DEFAULT,
+                profile,
+                serial: incomingSerial,
+              },
+            },
             { history: false },
           ),
         // A layout save reads the enumerable serial getter through JSON.
@@ -2231,6 +2242,75 @@ describe("src/terminal/view.ts", () => {
       await checkEvents(emulator.terminal, requestSaveLayout, false);
       view["emulator"] = null;
     });
+
+    it.each([true, false])(
+      "requests a layout save on the first fit only when history is on (restoreHistory=%s)",
+      async (restoreHistory) => {
+        const { requestSaveLayout, setProfile, view } = setup(),
+          resize = vi.spyOn(Terminal.prototype, "resize");
+        await setProfile({
+          ...Settings.Profile.DEFAULTS.integrated,
+          restoreHistory,
+        });
+        await tick();
+        expect(resize).toHaveBeenCalledOnce();
+        expect(requestSaveLayout).toHaveBeenCalledTimes(restoreHistory ? 1 : 0);
+        view["emulator"] = null;
+      },
+    );
+
+    it("ignores writes from the replaced emulator while its close is pending", async () => {
+      const { requestSaveLayout, setProfile, view } = setup(),
+        profile = {
+          ...Settings.Profile.DEFAULTS.integrated,
+          restoreHistory: true,
+        };
+      await setProfile(profile);
+      await tick();
+      const first = view["emulator"];
+      expect.assert(first);
+      const closing = deferred(),
+        close = vi.spyOn(first, "close").mockImplementationOnce(async () => {
+          await closing.promise;
+          first.terminal.dispose();
+        });
+      try {
+        await setProfile({ ...profile, name: "replacement" });
+        await tick();
+        const second = view["emulator"];
+        expect.assert(second && second !== first);
+        expect(close).toHaveBeenCalledOnce();
+        requestSaveLayout.mockClear();
+        await new Promise<void>((resolve) => {
+          first.terminal.write("late output", resolve);
+        });
+        expect(requestSaveLayout).not.toHaveBeenCalled();
+      } finally {
+        closing.resolve(undefined);
+        view["emulator"] = null;
+      }
+    });
+
+    it.each([true, false])(
+      "passes the previous emulator's scrollback with history on and undefined with history off (restoreHistory=%s)",
+      async (restoreHistory) => {
+        const { setProfile, view } = setup(),
+          profile = Settings.Profile.DEFAULTS.integrated;
+        await setProfile({ ...profile, restoreHistory: true });
+        await tick();
+        await setProfile(
+          { ...profile, restoreHistory },
+          { ...serial, data: "incoming" },
+        );
+        await tick();
+        const replacement = vi.mocked(TerminalView.EMULATOR).mock.calls[1];
+        expect.assert(replacement);
+        // With history on, this records 3.30.1's behaviour: the running
+        // emulator's output wins over an incoming serial. It is not a rule.
+        expect(replacement[2]).toEqual(restoreHistory ? serial : undefined);
+        view["emulator"] = null;
+      },
+    );
   });
 
   describe("getDisplayText", () => {
