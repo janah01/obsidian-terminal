@@ -5494,10 +5494,11 @@ describe("program status on the tab", () => {
       expect(view["rawTitle"]).toBe("9/9");
       expect(updateHeader).not.toHaveBeenCalled();
       expect(requestUpdateLayout).not.toHaveBeenCalled();
-      expect(requestSaveLayout).toHaveBeenCalledTimes(100);
+      // Restore history is off here (the default): parsed writes request no save, and titles add none.
+      expect(requestSaveLayout).not.toHaveBeenCalled();
     });
 
-    it("updates the active tab and window each frame and requests a save for each parsed write", async () => {
+    it("updates the active tab and window each frame and requests no layout save with history off", async () => {
       const {
         drawn,
         requestSaveLayout,
@@ -5511,7 +5512,7 @@ describe("program status on the tab", () => {
       title("build");
       expect(drawn()).toEqual([]);
       expect(updateTitle).not.toHaveBeenCalled();
-      expect(requestSaveLayout).toHaveBeenCalledTimes(2);
+      expect(requestSaveLayout).not.toHaveBeenCalled();
       runFrames();
       expect([
         tabText.textContent,
@@ -5530,9 +5531,9 @@ describe("program status on the tab", () => {
       ]).toEqual(["done", "done", "done"]);
       expect(drawn()).toEqual(["build", "done"]);
       expect(updateTitle).toHaveBeenCalledTimes(2);
-      expect(requestSaveLayout).toHaveBeenCalledTimes(4);
+      expect(requestSaveLayout).not.toHaveBeenCalled();
       vi.advanceTimersByTime(3000);
-      expect(requestSaveLayout).toHaveBeenCalledTimes(4);
+      expect(requestSaveLayout).not.toHaveBeenCalled();
       expect(requestUpdateLayout).not.toHaveBeenCalled();
     });
 
@@ -5549,10 +5550,10 @@ describe("program status on the tab", () => {
       expect(drawn()).toEqual(titles);
       expect(titleEl.textContent).toBe("50");
       expect(document.title).toBe("50");
-      expect(requestSaveLayout).toHaveBeenCalledTimes(titles.length);
+      expect(requestSaveLayout).not.toHaveBeenCalled();
       vi.advanceTimersByTime(3000);
       expect(requestUpdateLayout).not.toHaveBeenCalled();
-      expect(requestSaveLayout).toHaveBeenCalledTimes(titles.length);
+      expect(requestSaveLayout).not.toHaveBeenCalled();
     });
 
     it("updates an inactive tab without changing the window title", async () => {
@@ -5909,7 +5910,7 @@ describe("program status on the tab", () => {
       runFrames();
       vi.advanceTimersByTime(2000);
       expect(drawn()).toEqual(["starting", "shell"]);
-      expect(requestSaveLayout).toHaveBeenCalledTimes(2);
+      expect(requestSaveLayout).not.toHaveBeenCalled();
     });
   });
 
