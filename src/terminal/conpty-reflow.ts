@@ -21,6 +21,12 @@
  * from it, and blank rows are added or dropped below the cursor; no text
  * changes.
  *
+ * The console host built into Windows also repaints its screen after a resize,
+ * over the rows xterm.js shows. Where ConPTY's top line is only the rest of a
+ * line whose start dropped off its top, those rows first go into the
+ * scrollback, with blank rows in their place: the whole line stays above the
+ * repaint, and the rest ConPTY paints shows once more below it.
+ *
  * Moving the viewport needs xterm.js internals: `_core._bufferService` and its
  * normal buffer. Each is checked before use, and the plain resize runs when
  * one is missing.
@@ -308,7 +314,7 @@ export function xtermReflowsForConPty(terminal: Terminal): boolean {
 interface XtermLines {
   readonly length: number;
   get: (index: number) => unknown;
-  splice: (start: number, deleteCount: number) => void;
+  splice: (start: number, deleteCount: number, ...items: unknown[]) => void;
 }
 
 interface XtermBuffer {
@@ -428,10 +434,77 @@ function shiftViewport(
   return 0 - moved;
 }
 
+/** The column after the last glyph of `row` that is not blank. */
+function textEnd(row: ConPtyRow): number {
+  let column = 0,
+    end = 0;
+  for (const glyph of row.glyphs) {
+    column += glyph.width;
+    if (!glyph.blank) {
+      end = column;
+    }
+  }
+  return end;
+}
+
+/**
+ * The rows of ConPTY's first line when xterm.js shows other text on them, or
+ * 0. ConPTY's top row always starts a line: after rows dropped off its top,
+ * that line can be the rest of one whose start is gone, while xterm.js still
+ * shows the whole line there. A first line that reaches the cursor's row
+ * counts as shown.
+ */
+function topLineMismatch(conPty: ConPtyScreen, shown: ConPtyScreen): number {
+  const last = conPty.rows.findIndex((row) => !row.wrapForced);
+  if (last < 0 || last >= conPty.cursorY) {
+    return 0;
+  }
+  for (let y = 0; y <= last; ++y) {
+    const row = conPty.rows[y],
+      shownRow = shown.rows[y];
+    if (
+      !row ||
+      !shownRow ||
+      row.wrapForced !== shownRow.wrapForced ||
+      textEnd(row) !== textEnd(shownRow)
+    ) {
+      return last + 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Move the top `count` visible rows of the normal buffer into the scrollback
+ * and put blank rows in their place: the rows below, the cursor and the saved
+ * cursor stay where they are.
+ */
+function guardTopRows(
+  service: XtermBufferService,
+  buffer: XtermBuffer,
+  rows: number,
+  count: number,
+): void {
+  const eraseAttr = buffer.getNullCell();
+  for (let moved = 0; moved < count; ++moved) {
+    service.scroll(eraseAttr);
+  }
+  // The rows scrolled in at the bottom are blank: move them to the top.
+  const bottom = buffer.ybase + rows,
+    blank: unknown[] = [];
+  for (let y = bottom - count; y < bottom; ++y) {
+    blank.push(buffer.lines.get(y));
+  }
+  buffer.lines.splice(bottom - count, count);
+  buffer.lines.splice(buffer.ybase, 0, ...blank);
+}
+
 /** What {@link ConPtyReflow.resize} did, for tests and diagnostics. */
 export interface ConPtyReflowResult {
   /** The cursor row ConPTY has after the resize, or `undefined` if unknown. */
   readonly conPtyCursorY: number | undefined;
+  /** Rows moved into the scrollback ahead of ConPTY's repaint. */
+  readonly guarded: number;
   /** Rows the viewport moved down the text; negative when it moved up. */
   readonly shifted: number;
 }
@@ -454,6 +527,16 @@ export class ConPtyReflow {
   #writes = 0;
   #screenWrites = -1;
   readonly #sizes: (readonly [columns: number, rows: number])[] = [];
+
+  /**
+   * Whether ConPTY repaints its screen after a resize, as the console host
+   * built into Windows does: it writes its own top line over the rows
+   * xterm.js shows there. When that line is only the rest of a line whose
+   * start dropped off ConPTY's top, the resize first moves those rows into
+   * the scrollback and puts blank rows in their place, so the whole line stays
+   * above the repaint.
+   */
+  public repaints = false;
 
   public constructor(protected readonly terminal: Terminal) {}
 
@@ -497,7 +580,7 @@ export class ConPtyReflow {
   /** Resize the terminal and move its viewport to ConPTY's cursor row. */
   public resize(columns: number, rows: number): ConPtyReflowResult {
     const { terminal } = this,
-      unchanged = { conPtyCursorY: void 0, shifted: 0 };
+      unchanged = { conPtyCursorY: void 0, guarded: 0, shifted: 0 };
     if (
       !this.correcting ||
       (terminal.cols === columns && terminal.rows === rows)
@@ -524,13 +607,23 @@ export class ConPtyReflow {
       after = reflowConPtyScreen(before, columns, rows);
     terminal.resize(columns, rows);
     const normal = service.buffers.normal;
-    let shifted = 0;
+    let guarded = 0,
+      shifted = 0;
     if (isXtermBuffer(normal) && service.buffers.active === normal) {
       shifted = shiftViewport(service, normal, rows, normal.y - after.cursorY);
+      if (this.repaints) {
+        guarded = topLineMismatch(
+          after,
+          readConPtyScreen(buffer.normal, columns, rows),
+        );
+        if (guarded > 0) {
+          guardTopRows(service, normal, rows, guarded);
+        }
+      }
     }
     this.#screen = after;
     this.#screenWrites = this.#writes;
-    return { conPtyCursorY: after.cursorY, shifted };
+    return { conPtyCursorY: after.cursorY, guarded, shifted };
   }
 
   public dispose(): void {

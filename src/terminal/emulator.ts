@@ -218,6 +218,10 @@ export class XtermTerminalEmulator<A> {
       await pty0.pipe(terminal);
       // ConPTY's screen now follows the terminal's.
       this.#conPtyReflow.active = pty0.win32Backend === "conpty";
+      void pty0.consoleHost?.then(({ engine }) => {
+        // The console host built into Windows repaints after every resize.
+        this.#conPtyReflow.repaints = engine === "conhost";
+      }, noop);
       return pty0;
     });
     this.pseudoterminal.catch(noop);
