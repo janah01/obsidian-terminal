@@ -161,6 +161,18 @@ export function reflowConPtyScreen(
   columns: number,
   rows: number,
 ): ConPtyScreen {
+  return reflowScreen(screen, columns, rows).screen;
+}
+
+/**
+ * {@link reflowConPtyScreen}, and whether text below the cursor dropped off the
+ * bottom: ConPTY keeps the cursor's row on the screen before any text below it.
+ */
+function reflowScreen(
+  screen: ConPtyScreen,
+  columns: number,
+  rows: number,
+): { readonly screen: ConPtyScreen; readonly cut: boolean } {
   const oldColumns = screen.columns,
     oldRows = screen.rows,
     cursorX = clamp(screen.cursorX, 0, oldColumns - 1),
@@ -183,8 +195,10 @@ export function reflowConPtyScreen(
     newY = 0,
     newYLimit = Infinity,
     newCursorX = 0,
-    newCursorY = 0;
-  for (let oldY = 0; oldY < oldHeight && newY < newYLimit; ++oldY) {
+    newCursorY = 0,
+    cut = false,
+    oldY = 0;
+  for (; oldY < oldHeight && newY < newYLimit; ++oldY) {
     const oldRow = oldRows[oldY] ?? blankRow();
     let limit = measureRight(oldRow, oldColumns);
     if (oldY === cursorY) {
@@ -200,6 +214,7 @@ export function reflowConPtyScreen(
       if (newY >= rows && newX === 0) {
         // Never write over the cursor's row.
         if (newY >= newYLimit) {
+          cut = true;
           break;
         }
         newRows[newY % rows] = blankRow();
@@ -235,14 +250,17 @@ export function reflowConPtyScreen(
   }
   const rotated = [...newRows.slice(firstRow), ...newRows.slice(0, firstRow)];
   return {
-    columns,
-    cursorX: newCursorX,
-    cursorY: newCursorY,
-    rows: rotated.map(({ glyphs, padded, wrapForced }) => ({
-      glyphs: [...glyphs],
-      padded,
-      wrapForced,
-    })),
+    cut: cut || oldY < oldHeight,
+    screen: {
+      columns,
+      cursorX: newCursorX,
+      cursorY: newCursorY,
+      rows: rotated.map(({ glyphs, padded, wrapForced }) => ({
+        glyphs: [...glyphs],
+        padded,
+        wrapForced,
+      })),
+    },
   };
 }
 
@@ -390,7 +408,8 @@ function isEmptyLine(line: unknown): boolean {
 /**
  * Move the visible rows of the normal buffer `shift` rows down the text: into
  * the scrollback when positive, back out of it when negative. The cursor and
- * the saved cursor stay on their text. Returns the rows moved.
+ * the saved cursor stay on their text; xterm.js counts the saved cursor's row
+ * from the top of the buffer, not of the screen. Returns the rows moved.
  */
 function shiftViewport(
   service: XtermBufferService,
@@ -403,9 +422,13 @@ function shiftViewport(
     // rows come in at the bottom, and xterm.js trims and scrolls as it does.
     const eraseAttr = buffer.getNullCell();
     for (let moved = 0; moved < shift; ++moved) {
+      const { ybase } = buffer;
       service.scroll(eraseAttr);
       buffer.y = Math.max(buffer.y - 1, 0);
-      buffer.savedY = Math.max(buffer.savedY - 1, 0);
+      if (buffer.ybase === ybase) {
+        // The scrollback was full and lost its first line: every line moved up.
+        buffer.savedY = Math.max(buffer.savedY - 1, 0);
+      }
     }
     return shift;
   }
@@ -429,9 +452,67 @@ function shiftViewport(
         ? buffer.ybase
         : Math.min(buffer.ydisp, buffer.ybase);
     buffer.y += moved;
-    buffer.savedY = Math.min(buffer.savedY + moved, rows - 1);
+    buffer.savedY = Math.min(buffer.savedY, buffer.lines.length - 1);
   }
   return 0 - moved;
+}
+
+/** Whether a row of the terminal holds anything, spaces included. */
+function hasText(buffer: IBuffer, y: number): boolean {
+  return (buffer.getLine(y)?.translateToString(true) ?? "") !== "";
+}
+
+/** The text after the line the cursor is on, which xterm.js reflows too. */
+interface TextBelowCursor {
+  /** Lines from the next one to the last that holds anything. */
+  readonly lines: number;
+  /** Rows of the cursor's own line below the cursor's row. */
+  readonly rows: number;
+}
+
+/**
+ * The text below the cursor's line, or `undefined` when there is none.
+ * xterm.js reflows as if every row it adds or drops were above the cursor, so
+ * when text below the cursor wraps differently, the cursor leaves its text.
+ * The cursor's own line is not reflowed unless `reflowCursorLine` is set.
+ */
+function textBelowCursor(buffer: IBuffer): TextBelowCursor | undefined {
+  const cursor = buffer.baseY + buffer.cursorY;
+  let end = cursor;
+  while (buffer.getLine(end + 1)?.isWrapped === true) {
+    ++end;
+  }
+  let last = buffer.length - 1;
+  while (last > end && !hasText(buffer, last)) {
+    --last;
+  }
+  let lines = 0;
+  for (let y = end + 1; y <= last; ++y) {
+    if (buffer.getLine(y)?.isWrapped === false) {
+      ++lines;
+    }
+  }
+  return lines > 0 ? { lines, rows: end - cursor } : void 0;
+}
+
+/**
+ * The screen row of the cursor's text after a resize, counted up from the last
+ * row that holds anything: the lines below it, then the rest of its own line.
+ */
+function cursorRowAbove(
+  buffer: IBuffer,
+  below: TextBelowCursor,
+): number | undefined {
+  let y = buffer.length - 1;
+  while (y >= 0 && !hasText(buffer, y)) {
+    --y;
+  }
+  for (let lines = 0; y >= 0; --y) {
+    if (buffer.getLine(y)?.isWrapped === false && ++lines === below.lines) {
+      return y - 1 - below.rows - buffer.baseY;
+    }
+  }
+  return void 0;
 }
 
 /** The column after the last glyph of `row` that is not blank. */
@@ -604,12 +685,20 @@ export class ConPtyReflow {
         this.#screen && this.#screenWrites === this.#writes
           ? this.#screen
           : readConPtyScreen(buffer.normal, terminal.cols, terminal.rows),
-      after = reflowConPtyScreen(before, columns, rows);
+      { cut, screen: after } = reflowScreen(before, columns, rows),
+      below = textBelowCursor(buffer.normal);
     terminal.resize(columns, rows);
     const normal = service.buffers.normal;
     let guarded = 0,
       shifted = 0;
-    if (isXtermBuffer(normal) && service.buffers.active === normal) {
+    // Where ConPTY dropped text below its cursor, the terminal cannot show
+    // ConPTY's rows: its rows stay as xterm.js put them.
+    if (!cut && isXtermBuffer(normal) && service.buffers.active === normal) {
+      const cursorY = below && cursorRowAbove(buffer.normal, below);
+      if (cursorY !== void 0 && cursorY >= 0 && cursorY < rows) {
+        // Back on its text: the rows xterm.js reflowed below it moved it.
+        normal.y = cursorY;
+      }
       shifted = shiftViewport(service, normal, rows, normal.y - after.cursorY);
       if (this.repaints) {
         guarded = topLineMismatch(

@@ -480,6 +480,144 @@ describe("ConPtyReflow", () => {
   });
 });
 
+describe("ConPtyReflow with the cursor above text", () => {
+  /** History lines, then `head`, 15 Xs and `footer`; the cursor on `head`. */
+  async function cursorAboveText(
+    columns: number,
+    history: number,
+  ): Promise<Terminal> {
+    const terminal = conPtyTerminal(columns, 5);
+    await write(
+      terminal,
+      [
+        ...Array.from({ length: history }, (_, index) => `h${String(index)}`),
+        "head",
+        "X".repeat(15),
+        "footer",
+      ].join("\r\n"),
+    );
+    const { normal } = terminal.buffer;
+    for (let y = 0; y < terminal.rows; ++y) {
+      if (
+        normal.getLine(normal.baseY + y)?.translateToString(true) === "head"
+      ) {
+        await write(terminal, `\x1b[${String(y + 1)};3H`);
+      }
+    }
+    return terminal;
+  }
+
+  it.each([
+    { from: 20, history: 0, scrollback: "no scrollback", to: 10 },
+    { from: 20, history: 30, scrollback: "scrollback", to: 10 },
+    { from: 10, history: 0, scrollback: "no scrollback", to: 20 },
+    { from: 10, history: 10, scrollback: "scrollback", to: 20 },
+  ])(
+    "keeps the cursor on its text when the Xs below it rewrap: $from to $to columns, $scrollback",
+    async ({ from, history, to }) => {
+      const terminal = await cursorAboveText(from, history),
+        reflow = new ConPtyReflow(terminal);
+      reflow.active = true;
+      try {
+        const { conPtyCursorY } = reflow.resize(to, 5),
+          { normal } = terminal.buffer;
+
+        // The rows line up with ConPTY's, and the cursor is on its text.
+        expect(normal.cursorY).toBe(conPtyCursorY);
+        expect(
+          normal
+            .getLine(normal.baseY + normal.cursorY)
+            ?.translateToString(true),
+        ).toBe("head");
+        // ConPTY writes on its own row, which shows `head`.
+        await write(terminal, `\x1b[${String((conPtyCursorY ?? 0) + 1)};3H*`);
+        expect(lines(terminal).slice(history)).toEqual([
+          "he*d",
+          "X".repeat(15),
+          "footer",
+        ]);
+      } finally {
+        reflow.dispose();
+        terminal.dispose();
+      }
+    },
+  );
+
+  it("leaves the rows alone where ConPTY drops text below its cursor", async () => {
+    // ConPTY keeps its cursor's row on the screen and drops what no longer
+    // fits below it; the terminal has nowhere to put rows below its last one.
+    const setUp = async (): Promise<Terminal> => {
+        const terminal = conPtyTerminal(20, 5);
+        await write(
+          terminal,
+          `head\r\n${["X", "W", "V"].map((char) => char.repeat(15)).join("\r\n")}\x1b[1;3H`,
+        );
+        return terminal;
+      },
+      corrected = await setUp(),
+      plain = await setUp(),
+      reflow = new ConPtyReflow(corrected);
+    reflow.active = true;
+    try {
+      expect(reflow.resize(10, 5)).toEqual({
+        conPtyCursorY: 0,
+        guarded: 0,
+        shifted: 0,
+      });
+      plain.resize(10, 5);
+      expect(lines(corrected)).toEqual(lines(plain));
+      expect(corrected.buffer.normal.cursorY).toBe(plain.buffer.normal.cursorY);
+    } finally {
+      reflow.dispose();
+      corrected.dispose();
+      plain.dispose();
+    }
+  });
+});
+
+describe("ConPtyReflow and the saved cursor", () => {
+  /** 100 history lines, five 15-character lines and a saved prompt. */
+  async function savedPrompt(scrollback: number): Promise<Terminal> {
+    const terminal = new Terminal({
+      allowProposedApi: true,
+      cols: 20,
+      rows: 5,
+      scrollback,
+      windowsPty: { backend: "conpty", buildNumber: 26100 },
+    });
+    await write(
+      terminal,
+      `${Array.from({ length: 100 }, (_, index) => `h${String(index)}`).join("\r\n")}\r\n${["a", "b", "c", "d", "e"].map((char) => char.repeat(15)).join("\r\n")}\r\n> \x1b7`,
+    );
+    return terminal;
+  }
+
+  it.each([
+    { scrollback: 1000, widths: [10, 20] },
+    { scrollback: 1000, widths: [10, 20, 10] },
+    { scrollback: 1000, widths: [10, 20, 10, 20] },
+    { scrollback: 20, widths: [10, 20] },
+  ])(
+    "restores it to the prompt after $widths with scrollback $scrollback",
+    async ({ scrollback, widths }) => {
+      const terminal = await savedPrompt(scrollback),
+        reflow = new ConPtyReflow(terminal);
+      reflow.active = true;
+      try {
+        for (const columns of widths) {
+          reflow.resize(columns, 5);
+        }
+        await write(terminal, "\x1b8*");
+
+        expect(lines(terminal).at(-1)).toBe("> *");
+      } finally {
+        reflow.dispose();
+        terminal.dispose();
+      }
+    },
+  );
+});
+
 describe("ConPtyReflow under a console host that repaints", () => {
   /** A glyph that keeps its character, so the repaint can write it. */
   interface TextGlyph extends ConPtyGlyph {
