@@ -20,7 +20,6 @@ import type {
 } from "@xterm/xterm";
 import get from "es-toolkit/compat/get";
 import { noop, throttle } from "es-toolkit/function";
-import type { ChildProcessByStdio } from "node:child_process";
 import type { AsyncOrSync } from "ts-essentials";
 import { BUNDLE } from "../imports.js";
 import {
@@ -36,6 +35,14 @@ import type { RendererAddon } from "./emulator-addons.js";
 import { applyEnv } from "./environment.js";
 import { ConPtyControlError, type Pseudoterminal } from "./pseudoterminal.js";
 import { writePromise } from "./utils.js";
+
+// Types only. Mobile builds flag static imports of Node.js built-ins, even
+// type-only imports. TypeScript erases this alias.
+type ChildProcessByStdio<
+  I extends null | import("node:stream").Writable,
+  O extends null | import("node:stream").Readable,
+  E extends null | import("node:stream").Readable,
+> = import("node:child_process").ChildProcessByStdio<I, O, E>;
 
 const childProcess = dynamicRequire<typeof import("node:child_process")>(
     BUNDLE,
