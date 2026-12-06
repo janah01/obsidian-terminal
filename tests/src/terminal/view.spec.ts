@@ -2608,7 +2608,10 @@ describe("closing terminal Find", () => {
     const { input, openFind, terminal } = await setupFind();
     terminal.select(6, 0, 6);
     pressKey(input, "Escape");
+    // Svelte 5.59 removes a component unmounted with `outro` a few microtasks
+    // after `tick()`, still before the next frame.
     await svelteTick();
+    await microtasks();
     expect(input.isConnected).toBe(false);
     expect(terminal.getSelection()).toBe("manual");
 
