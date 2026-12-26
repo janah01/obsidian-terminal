@@ -172,7 +172,7 @@ describe("reflowConPtyScreen", () => {
         152,
         [
           ...Array.from({ length: 58 }, () => "x".repeat(140)),
-          "C:\\perf-3.31>",
+          "C:\\workspace>",
         ],
         13,
         58,
@@ -593,6 +593,39 @@ describe("ConPtyReflow with the cursor above text", () => {
       reflow.dispose();
       corrected.dispose();
       plain.dispose();
+    }
+  });
+});
+
+describe("ConPtyReflow with one line that fills the buffer", () => {
+  it.each([
+    { change: "wider", columns: 20, rows: 5 },
+    { change: "narrower", columns: 8, rows: 5 },
+    { change: "taller", columns: 10, rows: 6 },
+  ])("ends when the terminal gets $change", async ({ columns, rows }) => {
+    const terminal = conPtyTerminal(10, 5),
+      reflow = new ConPtyReflow(terminal);
+    terminal.options.scrollback = 10;
+    // 20 rows of text without a line break, for a buffer of 15: the start of
+    // the line is gone, and every row that is left is a wrapped one.
+    await write(terminal, "0123456789".repeat(20));
+    reflow.active = true;
+    try {
+      const { normal } = terminal.buffer;
+      expect(
+        Array.from(
+          { length: normal.length },
+          (_, y) => normal.getLine(y)?.isWrapped,
+        ),
+      ).toEqual(Array.from({ length: 15 }, () => true));
+
+      const { conPtyCursorY } = reflow.resize(columns, rows);
+
+      expect([terminal.cols, terminal.rows]).toEqual([columns, rows]);
+      expect(normal.cursorY).toBe(conPtyCursorY);
+    } finally {
+      reflow.dispose();
+      terminal.dispose();
     }
   });
 });
